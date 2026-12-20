@@ -12,8 +12,34 @@ import type {
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{8,}$/;
 const DEFAULT_POLL_INTERVAL_MS = 1500;
-export const ACTIVITY_TAIL_BYTES = 64 * 1024;
+export const ACTIVITY_TAIL_BYTES = 256 * 1024;
 export const DETAIL_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+const DEFAULT_BG_TASK_LABEL = 'Running background task';
+
+const BG_TASK_START_RE =
+  /^(?:Created At:[^\r\n]*\r?\n)?Tool is running as a background task with task id:\s*([^\r\n]+)/;
+const BG_TASK_DESC_RE = /\r?\nTask Description:\s*([^\r\n]+)/;
+const BG_TASK_PASSIVE_DESC_RE = /^(?:Cron|Timer):/i;
+const BG_TASK_CANCEL_RE =
+  /^(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:[^\r\n]*\r?\n)?Task "([^"\r\n]+)" (?:cancelled|canceled|is not running)\b/;
+const BG_TASK_STATUS_RE =
+  /^(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:[^\r\n]*\r?\n)?Task:\s*([^\r\n]+)\r?\nStatus:\s*([A-Z_]+)/;
+const BG_TASK_NONE_RE =
+  /^(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:[^\r\n]*\r?\n)?No background tasks are currently running\./;
+const BG_TASK_SYS_DONE_RE =
+  /\[Message\]\s+[^\r\n]*\bcontent=Task id "([^"\r\n]+)" (?:finished|was canceled|was cancelled|failed|exited|timed out)\b/;
+const BG_TASK_SYS_STILL_RE =
+  /\[Message\]\s+[^\r\n]*\bsender=([^\s\r\n]+)\b[^\r\n]*\bcontent=Background command is still running after \d+s(?::\s*([^\r\n]+))?/;
+
+export interface ActiveBackgroundTask {
+  taskId: string;
+  label: string;
+}
+
+export interface TranscriptSummary {
+  activity: string | null;
+  activeBackgroundTask: ActiveBackgroundTask | null;
+}
 const DETAIL_BOARD_MAX_BYTES = 512 * 1024;
 const MAX_ACTIVITY_LEN = 48;
 export const MAX_DETAIL_STEPS = 120;
@@ -244,8 +270,7 @@ function extractLastBoldHeading(thinking: string): string | null {
   return last ? truncateText(last, MAX_ACTIVITY_LEN) : null;
 }
 
-export function extractActivityFromTranscriptText(text: string): string | null {
-  const entries = parseJsonLines(text);
+function extractActivityFromEntries(entries: unknown[]): string | null {
   for (let i = entries.length - 1; i >= 0; i--) {
     const raw = entries[i];
     if (!raw || typeof raw !== 'object') continue;
@@ -271,6 +296,147 @@ export function extractActivityFromTranscriptText(text: string): string | null {
     return null;
   }
   return null;
+}
+
+export function extractActiveBackgroundTaskFromEntries(
+  entries: unknown[],
+): ActiveBackgroundTask | null {
+  const openTasks = new Map<string, string>();
+  const excludedTasks = new Set<string>();
+  let lastPlanner: { stepIndex: number; calls: RawToolCall[] } | null = null;
+  let genericOffset = 0;
+
+  for (const raw of entries) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = raw as RawTranscriptEntry;
+
+    if (entry.type === 'PLANNER_RESPONSE') {
+      const stepIndex =
+        typeof entry.step_index === 'number' && Number.isFinite(entry.step_index)
+          ? entry.step_index
+          : -1;
+      const calls = Array.isArray(entry.tool_calls)
+        ? entry.tool_calls.filter((c): c is RawToolCall => Boolean(c) && typeof c === 'object')
+        : [];
+      lastPlanner = { stepIndex, calls };
+      genericOffset = 0;
+      continue;
+    }
+
+    if (typeof entry.content !== 'string') continue;
+    const content = entry.content;
+
+    if (entry.type === 'GENERIC') {
+      const callIdx =
+        typeof entry.step_index === 'number' &&
+        Number.isFinite(entry.step_index) &&
+        lastPlanner &&
+        lastPlanner.stepIndex >= 0
+          ? entry.step_index - lastPlanner.stepIndex - 1
+          : genericOffset;
+      genericOffset++;
+
+      const startMatch = BG_TASK_START_RE.exec(content);
+      if (startMatch) {
+        const taskId = startMatch[1]?.trim() ?? '';
+        if (!taskId) continue;
+        const desc = BG_TASK_DESC_RE.exec(content)?.[1]?.trim() ?? '';
+        const call =
+          lastPlanner && callIdx >= 0 && callIdx < lastPlanner.calls.length
+            ? lastPlanner.calls[callIdx]
+            : null;
+        const toolName = call
+          ? normalizeToolName(asNonEmptyString(call.name) ?? '').toLowerCase()
+          : '';
+        const args =
+          call?.args && typeof call.args === 'object'
+            ? (call.args as Record<string, unknown>)
+            : null;
+        const isDaemon =
+          args !== null &&
+          (args.IsDaemon === true || unquoteJsonString(args.IsDaemon).toLowerCase() === 'true');
+
+        if (BG_TASK_PASSIVE_DESC_RE.test(desc) || toolName === 'schedule' || isDaemon) {
+          excludedTasks.add(taskId);
+          openTasks.delete(taskId);
+          continue;
+        }
+
+        const callLabel = call ? labelToolCall(call) : null;
+        const label =
+          callLabel && callLabel.toLowerCase() !== toolName
+            ? callLabel
+            : desc
+              ? truncateText(desc, MAX_ACTIVITY_LEN)
+              : DEFAULT_BG_TASK_LABEL;
+        openTasks.delete(taskId);
+        openTasks.set(taskId, label);
+        continue;
+      }
+
+      const cancelMatch = BG_TASK_CANCEL_RE.exec(content);
+      if (cancelMatch) {
+        const taskId = cancelMatch[1]?.trim() ?? '';
+        if (taskId) openTasks.delete(taskId);
+        continue;
+      }
+
+      const statusMatch = BG_TASK_STATUS_RE.exec(content);
+      if (statusMatch) {
+        const taskId = statusMatch[1]?.trim() ?? '';
+        const status = statusMatch[2] ?? '';
+        if (!taskId) continue;
+        if (status === 'RUNNING') {
+          if (!excludedTasks.has(taskId) && !openTasks.has(taskId)) {
+            openTasks.set(taskId, DEFAULT_BG_TASK_LABEL);
+          }
+        } else {
+          openTasks.delete(taskId);
+        }
+        continue;
+      }
+
+      if (BG_TASK_NONE_RE.test(content)) {
+        openTasks.clear();
+      }
+      continue;
+    }
+
+    if (entry.type === 'SYSTEM_MESSAGE') {
+      const doneMatch = BG_TASK_SYS_DONE_RE.exec(content);
+      if (doneMatch) {
+        const taskId = doneMatch[1]?.trim() ?? '';
+        if (taskId) openTasks.delete(taskId);
+        continue;
+      }
+
+      const stillMatch = BG_TASK_SYS_STILL_RE.exec(content);
+      if (stillMatch) {
+        const taskId = stillMatch[1]?.trim() ?? '';
+        if (!taskId || excludedTasks.has(taskId) || openTasks.has(taskId)) continue;
+        const desc = stillMatch[2]?.trim() ?? '';
+        openTasks.set(taskId, desc ? truncateText(desc, MAX_ACTIVITY_LEN) : DEFAULT_BG_TASK_LABEL);
+      }
+    }
+  }
+
+  let latest: ActiveBackgroundTask | null = null;
+  for (const [taskId, label] of openTasks) {
+    latest = { taskId, label };
+  }
+  return latest;
+}
+
+export function extractTranscriptSummary(text: string): TranscriptSummary {
+  const entries = parseJsonLines(text);
+  return {
+    activity: extractActivityFromEntries(entries),
+    activeBackgroundTask: extractActiveBackgroundTaskFromEntries(entries),
+  };
+}
+
+export function extractActivityFromTranscriptText(text: string): string | null {
+  return extractActivityFromEntries(parseJsonLines(text));
 }
 
 export function parseMembersJson(text: string, mtimeMs: number): ParsedMembersFile | null {
@@ -492,7 +658,11 @@ export class SwarmWatcher {
   private readonly boardCache = new Map<string, CachedEntry<{ maxSeq: number; mtimeMs: number }>>();
   private readonly activityCache = new Map<
     string,
-    CachedEntry<{ activity: string | null; mtimeMs: number }>
+    CachedEntry<{
+      activity: string | null;
+      activeBackgroundTask: ActiveBackgroundTask | null;
+      mtimeMs: number;
+    }>
   >();
 
   private readonly droneAssignments = new Map<string, Map<string, number>>();
@@ -595,6 +765,7 @@ export class SwarmWatcher {
         for (const { name, raw } of active) {
           const conversationId = asNonEmptyString(raw.conversation_id) ?? '';
           let activity: string | null = null;
+          let activeBackgroundTask: ActiveBackgroundTask | null = null;
           let activityMtimeMs = 0;
 
           if (isSafeId(conversationId)) {
@@ -609,13 +780,19 @@ export class SwarmWatcher {
             seenActivityPaths.add(transcriptPath);
             const actInfo = this.readActivityCached(transcriptPath);
             activity = actInfo.activity;
+            activeBackgroundTask = actInfo.activeBackgroundTask;
             activityMtimeMs = actInfo.mtimeMs;
           }
 
-          const wakeMode = asNonEmptyString(raw.wake_mode) ?? 'working';
-          const state: SwarmWorkerState =
-            wakeMode === 'mentions' || wakeMode === 'all' ? 'waiting' : 'working';
           const phase = asNonEmptyString(raw.phase) ?? 'RUNNING';
+          const wakeMode = asNonEmptyString(raw.wake_mode) ?? 'working';
+          const isParkedOnBoard = wakeMode === 'mentions' || wakeMode === 'all';
+          const bgTask = phase.toUpperCase() === 'RUNNING' ? activeBackgroundTask : null;
+          const state: SwarmWorkerState =
+            isParkedOnBoard && bgTask === null ? 'waiting' : 'working';
+          if (bgTask !== null && (!activity || activity === 'Waiting for posts')) {
+            activity = bgTask.label;
+          }
           const role = asNonEmptyString(raw.role) ?? 'worker';
           const model =
             asNonEmptyString(raw.applied_model) ??
@@ -794,11 +971,15 @@ export class SwarmWatcher {
     return value;
   }
 
-  private readActivityCached(filePath: string): { activity: string | null; mtimeMs: number } {
+  private readActivityCached(filePath: string): {
+    activity: string | null;
+    activeBackgroundTask: ActiveBackgroundTask | null;
+    mtimeMs: number;
+  } {
     const stat = safeStat(filePath);
     if (!stat) {
       this.activityCache.delete(filePath);
-      return { activity: null, mtimeMs: 0 };
+      return { activity: null, activeBackgroundTask: null, mtimeMs: 0 };
     }
     const key = statKey(stat);
     const cached = this.activityCache.get(filePath);
@@ -806,8 +987,12 @@ export class SwarmWatcher {
       return cached.value;
     }
     const read = readFileTail(filePath, ACTIVITY_TAIL_BYTES, stat);
+    const summary = read
+      ? extractTranscriptSummary(read.text)
+      : { activity: null, activeBackgroundTask: null };
     const value = {
-      activity: read ? extractActivityFromTranscriptText(read.text) : null,
+      activity: summary.activity,
+      activeBackgroundTask: summary.activeBackgroundTask,
       mtimeMs: stat.mtimeMs,
     };
     this.activityCache.set(filePath, { key, value });

@@ -776,4 +776,564 @@ describe('SwarmWatcher', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('keeps parked worker working while a background run_command task is open and settles on completion', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-swarm-bg-'));
+    try {
+      const parentSession = 'aaaaaaaa-1111-4111-8111-111111111111';
+      const workerConv = 'bbbbbbbb-2222-4222-8222-222222222222';
+      const taskId = `${workerConv}/task-11`;
+      const noSummaryConv = 'cccccccc-3333-4333-8333-333333333333';
+      const noSummaryTaskId = `${noSummaryConv}/task-2`;
+
+      writeSwarm(dir, parentSession, {
+        title: 'Stage tenants',
+        members: {
+          'inv-standalone': {
+            conversation_id: workerConv,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          'desc-fallback': {
+            conversation_id: noSummaryConv,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'all',
+            killed: false,
+          },
+        },
+      });
+
+      const baseLines = [
+        JSON.stringify({
+          step_index: 10,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            {
+              name: 'run_command',
+              args: {
+                CommandLine: '"cd /opt/django/projects/merlin_staging && python manage.py import"',
+                toolSummary: '"Import hoelzel into merlin_staging, set dev domain, clean unit"',
+              },
+            },
+            {
+              name: 'run_command',
+              args: {
+                CommandLine: '"cat manifest.txt"',
+                toolSummary: '"Read manifest"',
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 11,
+          type: 'GENERIC',
+          content: `Created At: 2026-12-20T10:32:32+01:00\nTool is running as a background task with task id: ${taskId}\nTask Description: cd /opt/django/projects/merlin_staging/qbase && ../qenv/bin/python manage.py import_tenant`,
+        }),
+        JSON.stringify({
+          step_index: 12,
+          type: 'GENERIC',
+          content:
+            'Created At: 2026-12-20T10:32:32+01:00\nCompleted At: 2026-12-20T10:32:33+01:00\nCommand exited with code 0.\n\nCommand output:\nformat=2',
+        }),
+        JSON.stringify({
+          step_index: 13,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'swarm_wait', args: { since: '115' } }],
+        }),
+        JSON.stringify({
+          step_index: 14,
+          type: 'GENERIC',
+          content: 'Waiting for a message that calls on you by name, or on @all posted after #115.',
+        }),
+      ];
+      const transcriptPath = writeTranscript(dir, workerConv, `${baseLines.join('\n')}\n`);
+
+      const noSummaryLines = [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            {
+              name: 'run_command',
+              args: { CommandLine: '"sleep 120"' },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'GENERIC',
+          content: `Created At: 2026-12-20T10:32:32+01:00\nTool is running as a background task with task id: ${noSummaryTaskId}\nTask Description: sleep 120 && echo done running a very long stage migration script`,
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'swarm_wait', args: { since: '1' } }],
+        }),
+      ];
+      writeTranscript(dir, noSummaryConv, `${noSummaryLines.join('\n')}\n`);
+
+      const watcher = new SwarmWatcher({
+        appDataDir: dir,
+        pollIntervalMs: 0,
+        getActiveAgyAgents: () => [{ id: 'pier', sessionId: parentSession }],
+        onChange: () => {},
+      });
+
+      const first = watcher.refreshNow();
+      const inv = first.find((w) => w.name === 'inv-standalone');
+      const fallback = first.find((w) => w.name === 'desc-fallback');
+      assert.ok(inv && fallback);
+      assert.equal(inv.state, 'working');
+      assert.equal(inv.activity, 'Import hoelzel into merlin_staging, set dev dom…');
+      assert.equal(fallback.state, 'working');
+      assert.equal(fallback.activity, 'sleep 120 && echo done running a very long stag…');
+
+      // Task finishes -> worker settles back to waiting with 'Waiting for posts'
+      const doneLine = JSON.stringify({
+        step_index: 15,
+        type: 'SYSTEM_MESSAGE',
+        content: `[Message] timestamp=2026-12-20T09:45:00Z sender=${taskId} priority=MESSAGE_PRIORITY_HIGH content=Task id "${taskId}" finished with result:\nCommand exited with code 0.`,
+      });
+      writeFileSync(transcriptPath, `${[...baseLines, doneLine].join('\n')}\n`);
+      const future = new Date(Date.now() + 2000);
+      utimesSync(transcriptPath, future, future);
+
+      const after = watcher.refreshNow();
+      const invAfter = after.find((w) => w.name === 'inv-standalone');
+      assert.ok(invAfter);
+      assert.equal(invAfter.state, 'waiting');
+      assert.equal(invAfter.activity, 'Waiting for posts');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles background task cancel, status recovery, clear-all, still-running, and concurrent tasks', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-swarm-bg-var-'));
+    try {
+      const parentSession = '12121212-1111-4111-8111-111111111111';
+      const cancelConv = '13131313-2222-4222-8222-222222222222';
+      const sysCancelConv = '14141414-3333-4333-8333-333333333333';
+      const statusConv = '15151515-4444-4444-8444-444444444444';
+      const stillConv = '16161616-5555-4555-8555-555555555555';
+      const multiConv = '17171717-6666-4666-8666-666666666666';
+
+      writeSwarm(dir, parentSession, {
+        title: 'Variants',
+        members: {
+          'a-cancel': {
+            conversation_id: cancelConv,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          'b-syscancel': {
+            conversation_id: sysCancelConv,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          'c-status': {
+            conversation_id: statusConv,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          'd-still': {
+            conversation_id: stillConv,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          'e-multi': {
+            conversation_id: multiConv,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+        },
+      });
+
+      const waitLines = [
+        JSON.stringify({
+          step_index: 90,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'swarm_wait', args: { since: '1' } }],
+        }),
+      ];
+
+      // a-cancel: cancelled via manage_task
+      writeTranscript(
+        dir,
+        cancelConv,
+        [
+          JSON.stringify({
+            step_index: 1,
+            type: 'GENERIC',
+            content: `Created At: t\nTool is running as a background task with task id: ${cancelConv}/task-1\nTask Description: build A`,
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'GENERIC',
+            content: `Created At: t\nCompleted At: t\nTask "${cancelConv}/task-1" cancelled.`,
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+
+      // b-syscancel: canceled via SYSTEM_MESSAGE
+      writeTranscript(
+        dir,
+        sysCancelConv,
+        [
+          JSON.stringify({
+            step_index: 1,
+            type: 'GENERIC',
+            content: `Created At: t\nTool is running as a background task with task id: ${sysCancelConv}/task-1\nTask Description: build B`,
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'SYSTEM_MESSAGE',
+            content: `[Message] timestamp=t sender=${sysCancelConv}/task-1 priority=MESSAGE_PRIORITY_LOW content=Task id "${sysCancelConv}/task-1" was canceled with result:\nTool execution was canceled`,
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+
+      // c-status: recovered from Status: RUNNING when start scrolled out of tail, then closed by DONE / No background tasks
+      const statusPath = writeTranscript(
+        dir,
+        statusConv,
+        [
+          JSON.stringify({
+            step_index: 50,
+            type: 'GENERIC',
+            content: `Created At: t\nCompleted At: t\nTask: ${statusConv}/task-9\nStatus: RUNNING\nLog: file:///tmp/task-9.log`,
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+
+      // d-still: recovered from still-running notification when start scrolled out, and preserves existing label when already open
+      const stillPath = writeTranscript(
+        dir,
+        stillConv,
+        [
+          JSON.stringify({
+            step_index: 60,
+            type: 'SYSTEM_MESSAGE',
+            content: `[Message] timestamp=t sender=${stillConv}/task-7 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 600s: ./build.sh flock_staging`,
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+
+      // e-multi: two concurrent tasks; finishing task-1 leaves task-2 active
+      const multiPath = writeTranscript(
+        dir,
+        multiConv,
+        [
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            tool_calls: [
+              { name: 'run_command', args: { toolSummary: '"First task"' } },
+              { name: 'run_command', args: { toolSummary: '"Second task"' } },
+            ],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'GENERIC',
+            content: `Created At: t\nTool is running as a background task with task id: ${multiConv}/task-1\nTask Description: cmd1`,
+          }),
+          JSON.stringify({
+            step_index: 3,
+            type: 'GENERIC',
+            content: `Created At: t\nTool is running as a background task with task id: ${multiConv}/task-2\nTask Description: cmd2`,
+          }),
+          JSON.stringify({
+            step_index: 4,
+            type: 'SYSTEM_MESSAGE',
+            content: `[Message] timestamp=t sender=${multiConv}/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id "${multiConv}/task-1" finished with result:\nok`,
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+
+      const watcher = new SwarmWatcher({
+        appDataDir: dir,
+        pollIntervalMs: 0,
+        getActiveAgyAgents: () => [{ id: 'pier', sessionId: parentSession }],
+        onChange: () => {},
+      });
+
+      const snap1 = watcher.refreshNow();
+      assert.equal(snap1.find((w) => w.name === 'a-cancel')?.state, 'waiting');
+      assert.equal(snap1.find((w) => w.name === 'b-syscancel')?.state, 'waiting');
+      assert.equal(snap1.find((w) => w.name === 'c-status')?.state, 'working');
+      assert.equal(snap1.find((w) => w.name === 'c-status')?.activity, 'Running background task');
+      assert.equal(snap1.find((w) => w.name === 'd-still')?.state, 'working');
+      assert.equal(snap1.find((w) => w.name === 'd-still')?.activity, './build.sh flock_staging');
+      assert.equal(snap1.find((w) => w.name === 'e-multi')?.state, 'working');
+      assert.equal(snap1.find((w) => w.name === 'e-multi')?.activity, 'Second task');
+
+      // Now close c-status with Status: DONE, preserve existing label on d-still, and clear e-multi with No background tasks
+      const t2 = new Date(Date.now() + 2000);
+      writeFileSync(
+        statusPath,
+        [
+          JSON.stringify({
+            step_index: 50,
+            type: 'GENERIC',
+            content: `Created At: t\nCompleted At: t\nTask: ${statusConv}/task-9\nStatus: RUNNING\nLog: file:///tmp/task-9.log`,
+          }),
+          JSON.stringify({
+            step_index: 51,
+            type: 'GENERIC',
+            content: `Created At: t\nCompleted At: t\nTask: ${statusConv}/task-9\nStatus: DONE\nLog: file:///tmp/task-9.log`,
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+      utimesSync(statusPath, t2, t2);
+
+      writeFileSync(
+        stillPath,
+        [
+          JSON.stringify({
+            step_index: 58,
+            type: 'PLANNER_RESPONSE',
+            tool_calls: [{ name: 'run_command', args: { toolSummary: '"Build staging image"' } }],
+          }),
+          JSON.stringify({
+            step_index: 59,
+            type: 'GENERIC',
+            content: `Created At: t\nTool is running as a background task with task id: ${stillConv}/task-7\nTask Description: ./build.sh flock_staging`,
+          }),
+          JSON.stringify({
+            step_index: 60,
+            type: 'SYSTEM_MESSAGE',
+            content: `[Message] timestamp=t sender=${stillConv}/task-7 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 600s: ./build.sh flock_staging`,
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+      utimesSync(stillPath, t2, t2);
+
+      writeFileSync(
+        multiPath,
+        [
+          JSON.stringify({
+            step_index: 1,
+            type: 'GENERIC',
+            content: `Created At: t\nTool is running as a background task with task id: ${multiConv}/task-1\nTask Description: cmd1`,
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'GENERIC',
+            content: 'Created At: t\nCompleted At: t\nNo background tasks are currently running.',
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+      utimesSync(multiPath, t2, t2);
+
+      const snap2 = watcher.refreshNow();
+      assert.equal(snap2.find((w) => w.name === 'c-status')?.state, 'waiting');
+      assert.equal(snap2.find((w) => w.name === 'd-still')?.state, 'working');
+      assert.equal(snap2.find((w) => w.name === 'd-still')?.activity, 'Build staging image');
+      assert.equal(snap2.find((w) => w.name === 'e-multi')?.state, 'waiting');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores cron/timer schedules, daemons, STOPPED phase, and echoed transcript lines, while preferring active tool labels', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-swarm-bg-guard-'));
+    try {
+      const parentSession = '21212121-1111-4111-8111-111111111111';
+      const monitorConv = '22222222-2222-4222-8222-222222222222';
+      const daemonConv = '23232323-3333-4333-8333-333333333333';
+      const stoppedConv = '24242424-4444-4444-8444-444444444444';
+      const echoConv = '25252525-5555-4555-8555-555555555555';
+      const activeConv = '26262626-6666-4666-8666-666666666666';
+
+      writeSwarm(dir, parentSession, {
+        title: 'Guards',
+        members: {
+          monitor: {
+            conversation_id: monitorConv,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          daemon: {
+            conversation_id: daemonConv,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          stopped: {
+            conversation_id: stoppedConv,
+            role: 'worker',
+            phase: 'STOPPED',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          echo: {
+            conversation_id: echoConv,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          active: {
+            conversation_id: activeConv,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'working',
+            killed: false,
+          },
+        },
+      });
+
+      const waitLines = [
+        JSON.stringify({
+          step_index: 50,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'swarm_wait', args: { since: '1' } }],
+        }),
+      ];
+
+      // monitor: schedule cron task + later Status: RUNNING must stay waiting
+      writeTranscript(
+        dir,
+        monitorConv,
+        [
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            tool_calls: [{ name: 'schedule', args: { CronExpression: '"*/3 * * * *"' } }],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'GENERIC',
+            content: `Created At: t\nTool is running as a background task with task id: ${monitorConv}/task-2\nTask Description: Cron: */3 * * * *, Prompt: [monitor] tick`,
+          }),
+          JSON.stringify({
+            step_index: 3,
+            type: 'GENERIC',
+            content: `Created At: t\nCompleted At: t\nTask: ${monitorConv}/task-2\nStatus: RUNNING`,
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+
+      // daemon: IsDaemon: "true" must stay waiting even after still-running message
+      writeTranscript(
+        dir,
+        daemonConv,
+        [
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            tool_calls: [
+              { name: 'run_command', args: { IsDaemon: '"true"', toolSummary: '"Dev server"' } },
+            ],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'GENERIC',
+            content: `Created At: t\nTool is running as a background task with task id: ${daemonConv}/task-2\nTask Description: npm run dev`,
+          }),
+          JSON.stringify({
+            step_index: 3,
+            type: 'SYSTEM_MESSAGE',
+            content: `[Message] timestamp=t sender=${daemonConv}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 120s: npm run dev`,
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+
+      // stopped: unclosed background task with phase=STOPPED must stay waiting
+      writeTranscript(
+        dir,
+        stoppedConv,
+        [
+          JSON.stringify({
+            step_index: 1,
+            type: 'GENERIC',
+            content: `Created At: t\nTool is running as a background task with task id: ${stoppedConv}/task-1\nTask Description: long task`,
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+
+      // echo: line inside Command output must NOT false-positive
+      writeTranscript(
+        dir,
+        echoConv,
+        [
+          JSON.stringify({
+            step_index: 1,
+            type: 'GENERIC',
+            content:
+              'Created At: t\nCompleted At: t\nCommand exited with code 0.\n\nCommand output:\nTool is running as a background task with task id: fake/task-1',
+          }),
+          ...waitLines,
+        ].join('\n'),
+      );
+
+      // active: wake_mode=working with a newer read_file call keeps 'Read foo.py'
+      writeTranscript(
+        dir,
+        activeConv,
+        [
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            tool_calls: [{ name: 'run_command', args: { toolSummary: '"Background import"' } }],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'GENERIC',
+            content: `Created At: t\nTool is running as a background task with task id: ${activeConv}/task-2\nTask Description: import`,
+          }),
+          JSON.stringify({
+            step_index: 3,
+            type: 'PLANNER_RESPONSE',
+            tool_calls: [{ name: 'read_file', args: { Path: '"/tmp/foo.py"' } }],
+          }),
+        ].join('\n'),
+      );
+
+      const watcher = new SwarmWatcher({
+        appDataDir: dir,
+        pollIntervalMs: 0,
+        getActiveAgyAgents: () => [{ id: 'pier', sessionId: parentSession }],
+        onChange: () => {},
+      });
+
+      const workers = watcher.refreshNow();
+      assert.equal(workers.find((w) => w.name === 'monitor')?.state, 'waiting');
+      assert.equal(workers.find((w) => w.name === 'daemon')?.state, 'waiting');
+      assert.equal(workers.find((w) => w.name === 'stopped')?.state, 'waiting');
+      assert.equal(workers.find((w) => w.name === 'echo')?.state, 'waiting');
+      const active = workers.find((w) => w.name === 'active');
+      assert.equal(active?.state, 'working');
+      assert.equal(active?.activity, 'Read foo.py');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
