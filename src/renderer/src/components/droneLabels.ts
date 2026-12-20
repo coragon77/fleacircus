@@ -59,6 +59,16 @@ export function getDronePlateTag(kind: SwarmWorkerKind): 'SUB' | 'SWARM' {
   return kind === 'subagent' ? 'SUB' : 'SWARM';
 }
 
+export function formatDroneSummaryCount(
+  workers: readonly Pick<SwarmWorkerRecord, 'kind'>[],
+): string | null {
+  const { total, group } = getDroneCounts(workers);
+  if (group === null) return null;
+  if (group === 'subagent') return `+ ${total} sub`;
+  if (group === 'swarm') return `+ ${total} swarm`;
+  return `+ ${total} drones`;
+}
+
 export function formatDroneChipBadge(
   workers: readonly Pick<SwarmWorkerRecord, 'kind'>[],
   overflow = 0,
@@ -131,26 +141,33 @@ export function getDroneViewerMeta(
   worker: Pick<
     SwarmWorkerRecord,
     'kind' | 'engine' | 'name' | 'conversationId' | 'phase' | 'wakeMode' | 'workspaceMode'
-  >,
+  > &
+    Partial<Pick<SwarmWorkerRecord, 'state'>>,
   parentName: string,
   deskLabel: string,
 ): DroneViewerMeta {
   const isSubagent = worker.kind === 'subagent';
   const trimmedConvId = worker.conversationId.trim();
   const trimmedWakeMode = worker.wakeMode.trim();
+  const trimmedPhase = worker.phase.trim();
+  const phaseLabel =
+    trimmedPhase.length > 0 ? trimmedPhase : worker.state === 'waiting' ? 'IDLE' : 'RUNNING';
   const canCopyAgyResume = worker.engine === 'agy' && trimmedConvId.length > 0;
   const kindNounLower = isSubagent ? 'subagent' : 'swarm worker';
   const kindNounTitle = isSubagent ? 'Subagent' : 'Swarm worker';
 
   const subLineParts: string[] = [];
   if (deskLabel.trim().length > 0) subLineParts.push(deskLabel.trim());
+  const ws = worker.workspaceMode?.trim();
   if (!isSubagent) {
-    const ws = worker.workspaceMode?.trim();
     subLineParts.push(`workspace: ${ws && ws.length > 0 ? ws : 'inherit'}`);
+  } else if (ws && ws.length > 0) {
+    subLineParts.push(`workspace: ${ws}`);
   }
   if (trimmedConvId.length > 0) {
-    const shortConv = trimmedConvId.length > 8 ? `${trimmedConvId.slice(0, 8)}…` : trimmedConvId;
-    subLineParts.push(`conv ${shortConv}`);
+    const shortId = trimmedConvId.length > 8 ? `${trimmedConvId.slice(0, 8)}…` : trimmedConvId;
+    const idPrefix = isSubagent && worker.engine === 'claude' ? 'agent' : 'conv';
+    subLineParts.push(`${idPrefix} ${shortId}`);
   }
 
   return {
@@ -161,8 +178,8 @@ export function getDroneViewerMeta(
       : `SWARM WORKER · READ-ONLY · NO PTY · Managed by ${parentName} (${worker.engine} swarm)`,
     phaseBadge:
       !isSubagent && trimmedWakeMode.length > 0
-        ? `${worker.phase} · wake:${trimmedWakeMode}`
-        : worker.phase,
+        ? `${phaseLabel} · wake:${trimmedWakeMode}`
+        : phaseLabel,
     subLineText: subLineParts.join(' · '),
     canCopyAgyResume,
     resumeCommand: canCopyAgyResume ? `agy --resume ${trimmedConvId}` : null,

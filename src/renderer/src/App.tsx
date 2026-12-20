@@ -18,6 +18,7 @@ import { SettingsPanel } from './components/SettingsPanel.js';
 import { SpawnModal } from './components/SpawnModal.js';
 import { SwarmViewerPanel } from './components/SwarmViewerPanel.js';
 import { TerminalPool } from './components/TerminalPool.js';
+import { formatDroneSummaryCount } from './components/droneLabels.js';
 import { OfficeFloor } from './scene/OfficeFloor.js';
 import { allocateSwarmSeats } from './scene/swarmSeats.js';
 import {
@@ -443,6 +444,7 @@ export function App() {
   const waitingCount = state.agents.filter((a) => a.state === 'waiting').length;
   const idleCount = state.agents.filter((a) => a.state === 'idle' && !a.backgroundActive).length;
   const detachedCount = state.agents.filter((a) => a.detached).length;
+  const droneSummaryCount = formatDroneSummaryCount(state.swarmWorkers);
   const totalUnread = useMemo(() => {
     let sum = 0;
     for (const a of state.agents) sum += state.unreadByAgent[a.id] ?? 0;
@@ -567,8 +569,7 @@ export function App() {
             )}
             <span>
               · {state.agents.length} agent{state.agents.length === 1 ? '' : 's'}
-              {state.swarmWorkers.length > 0 ? ` + ${state.swarmWorkers.length} swarm` : ''} · 18
-              desks
+              {droneSummaryCount ? ` ${droneSummaryCount}` : ''} · 18 desks
             </span>
           </div>
         </div>
@@ -726,10 +727,10 @@ export function App() {
               )}{' '}
               · <strong>{waitingCount}</strong> waiting · <strong>{idleCount}</strong> idle ·{' '}
               <strong>{detachedCount}</strong> kitty
-              {state.swarmWorkers.length > 0 && (
+              {droneSummaryCount && (
                 <>
                   {' · '}
-                  <strong>+{state.swarmWorkers.length}</strong> swarm
+                  <strong>{droneSummaryCount}</strong>
                 </>
               )}
             </span>

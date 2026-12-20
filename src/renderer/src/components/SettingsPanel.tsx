@@ -41,15 +41,16 @@ export function SettingsPanel(props: SettingsPanelProps) {
           <div className="settings-section-label">Office floor</div>
           <label className="settings-row" htmlFor="setting-full-swarm-viz">
             <span className="settings-copy">
-              <span className="settings-name">Full swarm/team visualisation</span>
+              <span className="settings-name">Full swarm &amp; subagent visualisation</span>
               <span className="settings-desc">
-                Show swarm robots and tether lines on the office floor. Swarm workers stay
-                accessible in the Agent Bar when their coordinator or a worker is selected.
+                Show swarm worker and subagent drones with tether lines on the office floor. Swarm
+                workers and subagents stay accessible in the Agent Bar when their parent agent or a
+                drone is selected.
               </span>
               <span
                 className={`settings-effect-pill ${settings.fullSwarmViz ? 'is-on' : 'is-off'}`}
               >
-                {settings.fullSwarmViz ? 'Floor: robots & lines shown' : 'Floor: clean · bar only'}
+                {settings.fullSwarmViz ? 'Floor: drones & lines shown' : 'Floor: clean · bar only'}
               </span>
             </span>
             <span className="settings-switch">

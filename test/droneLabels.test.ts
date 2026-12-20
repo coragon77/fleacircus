@@ -4,6 +4,7 @@ import {
   classifyDroneGroup,
   formatDroneChipBadge,
   formatDroneStripHeader,
+  formatDroneSummaryCount,
   getDroneCounts,
   getDronePlateTag,
   getDroneViewerMeta,
@@ -65,6 +66,34 @@ describe('droneLabels helpers', () => {
   it('returns SUB for subagent and SWARM for swarm floor nameplates', () => {
     assert.equal(getDronePlateTag('subagent'), 'SUB');
     assert.equal(getDronePlateTag('swarm'), 'SWARM');
+  });
+
+  it('formats topbar and ticker summary counts for empty, swarm, subagent, and mixed lists', () => {
+    assert.equal(formatDroneSummaryCount([]), null);
+    assert.equal(formatDroneSummaryCount([makeWorker({ kind: 'swarm' })]), '+ 1 swarm');
+    assert.equal(
+      formatDroneSummaryCount([
+        makeWorker({ id: 'w-1', kind: 'swarm' }),
+        makeWorker({ id: 'w-2', kind: 'swarm' }),
+      ]),
+      '+ 2 swarm',
+    );
+    assert.equal(formatDroneSummaryCount([makeWorker({ kind: 'subagent' })]), '+ 1 sub');
+    assert.equal(
+      formatDroneSummaryCount([
+        makeWorker({ id: 'w-1', kind: 'subagent' }),
+        makeWorker({ id: 'w-2', kind: 'subagent' }),
+      ]),
+      '+ 2 sub',
+    );
+    assert.equal(
+      formatDroneSummaryCount([
+        makeWorker({ id: 'w-1', kind: 'swarm' }),
+        makeWorker({ id: 'w-2', kind: 'subagent' }),
+        makeWorker({ id: 'w-3', kind: 'subagent' }),
+      ]),
+      '+ 3 drones',
+    );
   });
 
   it('formats AgentBar parent chip badges for swarm, subagent, mixed, and overflow', () => {
@@ -214,14 +243,14 @@ describe('droneLabels helpers', () => {
     assert.equal(noWake.resumeCommand, null);
   });
 
-  it('builds subagent viewer meta without wake/workspace clutter and gates Copy agy --resume', () => {
+  it('builds subagent viewer meta cleanly for agy and claude subagents', () => {
     const agySub = getDroneViewerMeta(
       makeWorker({
         kind: 'subagent',
         engine: 'agy',
         name: 'Scout',
         conversationId: 'sub-987654321',
-        workspaceMode: 'inherit',
+        workspaceMode: null,
         phase: 'working',
         wakeMode: 'auto',
       }),
@@ -244,27 +273,92 @@ describe('droneLabels helpers', () => {
     assert.equal(agySub.loadingLabel, 'Loading subagent transcript…');
     assert.equal(agySub.unavailableError, 'Subagent detail is currently unavailable.');
 
-    const claudeSub = getDroneViewerMeta(
+    const claudeWorktreeSub = getDroneViewerMeta(
       makeWorker({
         kind: 'subagent',
         engine: 'claude',
         name: 'Reviewer',
         conversationId: 'claude-sub-1234',
-        workspaceMode: 'share',
-        phase: 'running',
+        workspaceMode: 'worktree',
+        phase: 'RUNNING',
         wakeMode: 'board',
+        state: 'working',
       }),
       'Jim',
       'Desk 10',
     );
     assert.equal(
-      claudeSub.ribbonText,
+      claudeWorktreeSub.ribbonText,
       'SUBAGENT · READ-ONLY · NO PTY · Spawned by Jim (claude subagent)',
     );
-    assert.equal(claudeSub.phaseBadge, 'running');
-    assert.equal(claudeSub.subLineText, 'Desk 10 · conv claude-s…');
-    assert.equal(claudeSub.canCopyAgyResume, false);
-    assert.equal(claudeSub.resumeCommand, null);
+    assert.equal(claudeWorktreeSub.phaseBadge, 'RUNNING');
+    assert.equal(claudeWorktreeSub.subLineText, 'Desk 10 · workspace: worktree · agent claude-s…');
+    assert.equal(claudeWorktreeSub.canCopyAgyResume, false);
+    assert.equal(claudeWorktreeSub.resumeCommand, null);
+
+    const claudeIdleSub = getDroneViewerMeta(
+      makeWorker({
+        kind: 'subagent',
+        engine: 'claude',
+        name: 'Teammate',
+        conversationId: 'agt-42',
+        workspaceMode: null,
+        phase: 'IDLE',
+        wakeMode: '',
+        state: 'waiting',
+      }),
+      'Jim',
+      'Desk 11',
+    );
+    assert.equal(claudeIdleSub.phaseBadge, 'IDLE');
+    assert.equal(claudeIdleSub.subLineText, 'Desk 11 · agent agt-42');
+    assert.equal(claudeIdleSub.canCopyAgyResume, false);
+    assert.equal(claudeIdleSub.resumeCommand, null);
+
+    const claudeEmptyPhaseWaiting = getDroneViewerMeta(
+      makeWorker({
+        kind: 'subagent',
+        engine: 'claude',
+        name: 'Quiet',
+        conversationId: '   ',
+        workspaceMode: '   ',
+        phase: '  ',
+        state: 'waiting',
+      }),
+      'Jim',
+      'Desk 12',
+    );
+    assert.equal(claudeEmptyPhaseWaiting.phaseBadge, 'IDLE');
+    assert.equal(claudeEmptyPhaseWaiting.subLineText, 'Desk 12');
+
+    const claudeEmptyPhaseWorking = getDroneViewerMeta(
+      makeWorker({
+        kind: 'subagent',
+        engine: 'claude',
+        name: 'Busy',
+        conversationId: '',
+        workspaceMode: null,
+        phase: '',
+        state: 'working',
+      }),
+      'Jim',
+      'Desk 13',
+    );
+    assert.equal(claudeEmptyPhaseWorking.phaseBadge, 'RUNNING');
+    assert.equal(claudeEmptyPhaseWorking.subLineText, 'Desk 13');
+
+    const swarmEmptyPhaseWithWake = getDroneViewerMeta(
+      makeWorker({
+        kind: 'swarm',
+        engine: 'agy',
+        phase: '  ',
+        wakeMode: 'auto',
+        state: 'working',
+      }),
+      'Dwight',
+      'Desk 5',
+    );
+    assert.equal(swarmEmptyPhaseWithWake.phaseBadge, 'RUNNING · wake:auto');
 
     const agyEmptyConv = getDroneViewerMeta(
       makeWorker({
@@ -272,6 +366,7 @@ describe('droneLabels helpers', () => {
         engine: 'agy',
         name: 'Short',
         conversationId: '   ',
+        workspaceMode: null,
       }),
       'Pam',
       'Desk 8',
