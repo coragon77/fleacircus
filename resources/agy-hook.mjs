@@ -11,7 +11,7 @@ import {
 const TRANSCRIPT_TAIL_BYTES = 65536;
 const SUBAGENT_HEAD_BYTES = 2048;
 const FIRST_PROMPT_HEAD_BYTES = 8192;
-const SUBAGENT_SENDER_RE = /\[Message\]\s+timestamp=[^\r\n]*?\bsender=[0-9a-f-]{36}\b/;
+const SUBAGENT_SENDER_RE = /\[Message\]\s+timestamp=[^\r\n]*?\bsender=([0-9a-f-]{36})\b/;
 
 /**
  * Read the first user-prompt line from step 0 of an agy transcript (bounded 8 KB read).
@@ -67,31 +67,35 @@ function readFirstAgyUserPrompt(transcriptPath) {
 }
 
 /**
- * Return true iff `transcriptPath` belongs to an internal agy subagent conversation.
+ * Inspect step 0 of `transcriptPath` for an internal agy subagent header and return the parent
+ * sender UUID (or `null` if not a subagent / unreadable).
  * Across agy transcripts, root conversations start at step 0 with `source: "USER_EXPLICIT"` /
  * `type: "USER_INPUT"`, whereas subagents start with `source: "SYSTEM"` / `type: "SYSTEM_MESSAGE"`
  * carrying `[Message] timestamp=... sender=<parentUuid>`. Reading only the first 2 KB of line 1
  * handles multi-KB subagent briefs without parsing the whole line and fails open if unreadable.
  */
-function isAgySubagentTranscript(transcriptPath) {
-  if (typeof transcriptPath !== 'string' || !transcriptPath.trim()) return false;
+function readAgySubagentSender(transcriptPath) {
+  if (typeof transcriptPath !== 'string' || !transcriptPath.trim()) return null;
   let fd;
   try {
     const st = statSync(transcriptPath);
-    if (!st.isFile() || st.size === 0) return false;
+    if (!st.isFile() || st.size === 0) return null;
     const len = Math.min(st.size, SUBAGENT_HEAD_BYTES);
     const buf = Buffer.allocUnsafe(len);
     fd = openSync(transcriptPath, 'r');
     const bytesRead = readSync(fd, buf, 0, len, 0);
     const firstLine = buf.subarray(0, bytesRead).toString('utf8').split(/\r?\n/, 1)[0] ?? '';
-    return (
-      /"step_index"\s*:\s*0\b/.test(firstLine) &&
-      /"source"\s*:\s*"SYSTEM"/.test(firstLine) &&
-      /"type"\s*:\s*"SYSTEM_MESSAGE"/.test(firstLine) &&
-      SUBAGENT_SENDER_RE.test(firstLine)
-    );
+    if (
+      !/"step_index"\s*:\s*0\b/.test(firstLine) ||
+      !/"source"\s*:\s*"SYSTEM"/.test(firstLine) ||
+      !/"type"\s*:\s*"SYSTEM_MESSAGE"/.test(firstLine)
+    ) {
+      return null;
+    }
+    const match = SUBAGENT_SENDER_RE.exec(firstLine);
+    return match?.[1] ?? null;
   } catch {
-    return false;
+    return null;
   } finally {
     if (fd !== undefined) {
       try {
@@ -104,19 +108,47 @@ function isAgySubagentTranscript(transcriptPath) {
 }
 
 /**
- * Return true iff a hook payload belongs to an internal agy subagent conversation.
+ * Detect whether a hook payload belongs to an internal agy subagent conversation.
  * Prefers native HookArgsCommon fields (`parentConversationId` / `rootConversationId !== conversationId`)
  * with zero disk I/O or start-race, falling back to step-0 transcript sniffing if absent.
+ * Returns `{ parentSessionId, transcriptPath }` for subagents, or `null` for root conversations.
  */
-function isAgySubagentPayload(input) {
+function detectAgySubagent(input) {
+  const transcriptPath =
+    typeof input.transcriptPath === 'string' && input.transcriptPath.trim()
+      ? input.transcriptPath.trim()
+      : undefined;
   const parentId =
     typeof input.parentConversationId === 'string' ? input.parentConversationId.trim() : '';
-  if (parentId) return true;
+  if (parentId) return { parentSessionId: parentId, transcriptPath };
   const rootId =
     typeof input.rootConversationId === 'string' ? input.rootConversationId.trim() : '';
   const convId = typeof input.conversationId === 'string' ? input.conversationId.trim() : '';
-  if (rootId && convId && rootId !== convId) return true;
-  return isAgySubagentTranscript(input.transcriptPath);
+  if (rootId && convId && rootId !== convId) return { parentSessionId: rootId, transcriptPath };
+  const senderId = readAgySubagentSender(input.transcriptPath);
+  if (senderId) return { parentSessionId: senderId, transcriptPath };
+  return null;
+}
+
+function extractAgySessionId(input) {
+  return (
+    (typeof input.conversationId === 'string' && input.conversationId.trim()) ||
+    (typeof input.conversation_id === 'string' && input.conversation_id.trim()) ||
+    (typeof input.session_id === 'string' && input.session_id.trim()) ||
+    (typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string' &&
+      process.env.ANTIGRAVITY_CONVERSATION_ID.trim()) ||
+    undefined
+  );
+}
+
+function extractAgyModel(input) {
+  const rawModel =
+    (typeof input.modelName === 'string' && input.modelName.trim()) ||
+    (typeof input.model === 'string' && input.model.trim()) ||
+    (input.model && typeof input.model === 'object' && typeof input.model.id === 'string'
+      ? input.model.id.trim()
+      : '');
+  return rawModel && rawModel !== 'auto' ? rawModel : undefined;
 }
 
 /** Read the last non-empty JSONL line of an agy transcript and return its text iff it is a final PLANNER_RESPONSE. */
@@ -233,9 +265,40 @@ if (!process.env.FLEACIRCUS_SOCK || !process.env.FLEACIRCUS_AGENT_ID) {
 
 const input = await readStdinJson();
 
-// Internal agy subagents inherit FLEACIRCUS_* env vars from their parent PTY; ignore their
-// hooks so they never consume parent orientation/mail, flap parent state, or clobber sessionId.
-if (rawEvent !== 'StateUpdate' && isAgySubagentPayload(input)) {
+// Internal agy subagents inherit FLEACIRCUS_* env vars from their parent PTY; forward only
+// isolated `subagent_*` lifecycle events and always return `{}` so they never consume parent
+// orientation/mail, flap parent state, or clobber sessionId.
+const subagentInfo = rawEvent !== 'StateUpdate' ? detectAgySubagent(input) : null;
+if (subagentInfo) {
+  let subagentEvent = null;
+  switch (rawEvent) {
+    case 'SessionStart':
+      subagentEvent = 'subagent_start';
+      break;
+    case 'PreInvocation':
+    case 'PostToolUse':
+    case 'PostInvocation':
+      subagentEvent = 'subagent_activity';
+      break;
+    case 'Stop':
+      subagentEvent = 'subagent_stop';
+      break;
+  }
+  const subagentId = extractAgySessionId(input);
+  if (subagentEvent && subagentId) {
+    await sendHookEvent(
+      {
+        engine: 'agy',
+        event: subagentEvent,
+        subagentId,
+        parentSessionId: subagentInfo.parentSessionId,
+        transcriptPath: subagentInfo.transcriptPath,
+        model: extractAgyModel(input),
+        stopReason: rawEvent === 'Stop' ? mapAgyStopReason(input.terminationReason) : undefined,
+      },
+      80,
+    );
+  }
   process.stdout.write('{}\n');
   process.exit(0);
 }
@@ -307,20 +370,8 @@ if (!normalized) {
 const timeoutMs =
   rawEvent === 'Stop' || rawEvent === 'PreInvocation' ? DRAIN_HOOK_TIMEOUT_MS : undefined;
 
-const sessionId =
-  (typeof input.conversationId === 'string' && input.conversationId.trim()) ||
-  (typeof input.conversation_id === 'string' && input.conversation_id.trim()) ||
-  (typeof input.session_id === 'string' && input.session_id.trim()) ||
-  (typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string' &&
-    process.env.ANTIGRAVITY_CONVERSATION_ID.trim()) ||
-  undefined;
-const rawModel =
-  (typeof input.modelName === 'string' && input.modelName.trim()) ||
-  (typeof input.model === 'string' && input.model.trim()) ||
-  (input.model && typeof input.model === 'object' && typeof input.model.id === 'string'
-    ? input.model.id.trim()
-    : '');
-const model = rawModel && rawModel !== 'auto' ? rawModel : undefined;
+const sessionId = extractAgySessionId(input);
+const model = extractAgyModel(input);
 
 const checkpointStep =
   rawEvent === 'PreInvocation' ? readLastAgyCheckpointStep(input.transcriptPath) : undefined;

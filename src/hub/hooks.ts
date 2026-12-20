@@ -23,6 +23,8 @@ export interface HookServerCallbacks {
   onSessionTitle?(agentId: string, title: string, sessionId?: string): void;
   onMailAcked?(agentId: string, count: number): void;
   onHookProcessed?(agentId: string): void;
+  /** Strictly isolated callback for `subagent_*` events; never mutates parent agent state, sessionId, model, orientation, or mail. */
+  onSubagentEvent?(agent: AgentRecord, payload: HookPayload): void;
 }
 
 const MAX_ACTIVITY_LEN = 22;
@@ -325,6 +327,17 @@ export class HookServer {
     // (e.g. a claude agent invoking `agy -p` in Bash).
     if (payload.engine && payload.engine !== agent.engine) {
       return { ok: false, unreadCount: 0 };
+    }
+
+    // Subagent lifecycle hooks are strictly isolated from parent state, sessionId, model,
+    // orientation, and mail delivery.
+    if (
+      payload.event === 'subagent_start' ||
+      payload.event === 'subagent_activity' ||
+      payload.event === 'subagent_stop'
+    ) {
+      this.cb.onSubagentEvent?.(agent, payload);
+      return { ok: true, unreadCount: 0 };
     }
 
     this.db.releaseExpiredInFlightMail();

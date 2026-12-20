@@ -17,6 +17,7 @@ import {
   type HubSnapshot,
   type MailKind,
   type MailRecord,
+  type SwarmWorkerRecord,
 } from '../shared/types.js';
 import { loadFleacircusConfig, mergeDefaultArgs } from './config.js';
 import { HubDb } from './db.js';
@@ -30,6 +31,7 @@ import {
 } from './engines.js';
 import { HookServer } from './hooks.js';
 import { PtydClient } from './ptydClient.js';
+import { SubagentTracker, createAgySubagentAdapter } from './subagentTracker.js';
 import { SwarmWatcher } from './swarmWatcher.js';
 
 const DEFAULT_MAX_WAKES_PER_WINDOW = 6;
@@ -64,10 +66,14 @@ export interface HubOptions {
   silenceWaitingMs?: number;
   /** Debounce delay in ms before persisting an OSC window title to `sessions.title` (default 1_500). */
   titleFlushDebounceMs?: number;
-  /** Optional override for antigravity app data dir (read-only SwarmWatcher). */
+  /** Optional override for antigravity app data dir (read-only SwarmWatcher + agy SubagentTracker). */
   agyAppDataDir?: string;
-  /** Optional poll interval in ms for SwarmWatcher (default 1_500; 0 disables background timer). */
+  /** Optional poll interval in ms for SwarmWatcher + SubagentTracker (default 1_500; 0 disables background timer). */
   swarmPollIntervalMs?: number;
+  /** Optional appear debounce in ms for short-lived subagents (default 1_500). */
+  subagentShowDelayMs?: number;
+  /** Optional orphan TTL in ms for subagents missing a Stop hook (default 5 * 60_000). */
+  subagentOrphanTtlMs?: number;
   /** Optional spawn override for tests (e.g. launching `/bin/sh` instead of a vendor CLI). */
   commandOverride?: (o: {
     agentId: string;
@@ -84,6 +90,7 @@ export class HubServer {
   private readonly hooks: HookServer;
   private readonly ptyd: PtydClient;
   private readonly swarmWatcher: SwarmWatcher;
+  private readonly subagentTracker: SubagentTracker;
   private readonly subscribers = new Set<net.Socket>();
   /** Blocking `fleacircus mail --wait` waiters keyed by request mail ID. */
   private readonly mailWaiters = new Map<
@@ -118,12 +125,28 @@ export class HubServer {
   private readonly restoringIds = new Set<string>();
   /** Agents currently being explicitly killed so `onPtyExit` suppresses dropped-reply exit notices. */
   private readonly killingIds = new Set<string>();
-  /** Agy parent agent ids that currently have at least one actively working swarm worker. */
-  private swarmBackgroundAgentIds = new Set<string>();
+  /** Parent agent ids that currently have at least one actively working swarm or subagent drone. */
+  private observedBackgroundAgentIds = new Set<string>();
   private stopping = false;
 
   constructor(private readonly opts: HubOptions) {
     this.db = new HubDb(opts.dbPath);
+
+    this.subagentTracker = new SubagentTracker({
+      adapters: [createAgySubagentAdapter({ appDataDir: opts.agyAppDataDir })],
+      pollIntervalMs: opts.swarmPollIntervalMs,
+      showDelayMs: opts.subagentShowDelayMs,
+      orphanTtlMs: opts.subagentOrphanTtlMs,
+      getSwarmConversationIds: () => this.swarmWatcher.listConversationIds(),
+      getUsedDroneIndices: (parentAgentId) => this.swarmWatcher.getUsedDroneIndices(parentAgentId),
+      isParentActive: (parentAgentId) => {
+        const a = this.db.getAgent(parentAgentId);
+        return Boolean(a && a.state !== 'exited');
+      },
+      onChange: () => {
+        this.broadcastObservedWorkers();
+      },
+    });
 
     this.swarmWatcher = new SwarmWatcher({
       appDataDir: opts.agyAppDataDir,
@@ -132,30 +155,15 @@ export class HubServer {
         this.db
           .listAgents(false)
           .filter((a) => a.engine === 'agy' && a.state !== 'exited' && Boolean(a.sessionId)),
+      getUsedDroneIndices: (parentAgentId) =>
+        this.subagentTracker.getUsedDroneIndices(parentAgentId),
       onChange: (workers) => {
-        const nextBgIds = new Set<string>();
+        const swarmIds = new Set<string>();
         for (const w of workers) {
-          if (w.state === 'working') {
-            nextBgIds.add(w.parentAgentId);
-          }
+          if (w.conversationId) swarmIds.add(w.conversationId);
         }
-        const changedParentIds = new Set<string>();
-        for (const id of this.swarmBackgroundAgentIds) {
-          if (!nextBgIds.has(id)) changedParentIds.add(id);
-        }
-        for (const id of nextBgIds) {
-          if (!this.swarmBackgroundAgentIds.has(id)) changedParentIds.add(id);
-        }
-        this.swarmBackgroundAgentIds = nextBgIds;
-        if (!this.stopping) {
-          this.broadcast('swarm.updated', workers);
-          for (const agentId of changedParentIds) {
-            const agent = this.db.getAgent(agentId);
-            if (agent && agent.state === 'idle' && !this.hooks.isBackgroundActive(agentId)) {
-              this.broadcast('agent.updated', this.decorateAgent(agent));
-            }
-          }
-        }
+        this.subagentTracker.pruneExternal(swarmIds, false);
+        this.broadcastObservedWorkers();
       },
     });
 
@@ -223,6 +231,9 @@ export class HubServer {
       onHookProcessed: (agentId) => {
         this.requestWakeCheck(agentId);
       },
+      onSubagentEvent: (agent, payload) => {
+        this.subagentTracker.handleHookEvent(agent, payload);
+      },
     });
 
     this.ptyd = new PtydClient(
@@ -240,6 +251,7 @@ export class HubServer {
           this.lastWakeSkipKey.delete(ptyId);
           this.clearSilenceTimer(ptyId);
           cleanupLaunchDir(this.opts.launchDir, ptyId);
+          this.subagentTracker.removeParent(ptyId);
           const wasExplicitKill = this.killingIds.delete(ptyId);
           const { agent, changed } = this.db.markAgentExited(ptyId, 'pty_exit');
           if (changed && agent) {
@@ -313,11 +325,13 @@ export class HubServer {
     await this.hooks.start();
     await this.ptyd.connectAndReconcile();
     this.swarmWatcher.start();
+    this.subagentTracker.start();
     this.server = await probeAndListen(this.opts.hubSock, (sock) => this.onClient(sock));
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.subagentTracker.stop();
     this.swarmWatcher.stop();
     for (const [mailId, waiter] of this.mailWaiters) {
       this.mailWaiters.delete(mailId);
@@ -345,7 +359,7 @@ export class HubServer {
     }
     this.silenceTimers.clear();
     this.wakeTimestamps.clear();
-    this.swarmBackgroundAgentIds.clear();
+    this.observedBackgroundAgentIds.clear();
     for (const s of this.subscribers) s.destroy();
     this.subscribers.clear();
     this.ptyd.stop();
@@ -379,8 +393,47 @@ export class HubServer {
       agents,
       unreadByAgent: this.db.unreadCountsByAgent(),
       health: this.getHealth(),
-      swarmWorkers: this.swarmWatcher.listWorkers(),
+      swarmWorkers: this.getAllObservedWorkers(),
     };
+  }
+
+  private getAllObservedWorkers(): SwarmWorkerRecord[] {
+    const swarmWorkers = this.swarmWatcher.listWorkers();
+    const swarmConvIds = new Set<string>();
+    for (const w of swarmWorkers) {
+      if (w.conversationId) swarmConvIds.add(w.conversationId);
+    }
+    const subagentWorkers = this.subagentTracker
+      .listWorkers()
+      .filter((w) => !w.conversationId || !swarmConvIds.has(w.conversationId));
+    return [...swarmWorkers, ...subagentWorkers];
+  }
+
+  private broadcastObservedWorkers(): void {
+    const workers = this.getAllObservedWorkers();
+    const nextBgIds = new Set<string>();
+    for (const w of workers) {
+      if (w.state === 'working') {
+        nextBgIds.add(w.parentAgentId);
+      }
+    }
+    const changedParentIds = new Set<string>();
+    for (const id of this.observedBackgroundAgentIds) {
+      if (!nextBgIds.has(id)) changedParentIds.add(id);
+    }
+    for (const id of nextBgIds) {
+      if (!this.observedBackgroundAgentIds.has(id)) changedParentIds.add(id);
+    }
+    this.observedBackgroundAgentIds = nextBgIds;
+    if (!this.stopping) {
+      this.broadcast('swarm.updated', workers);
+      for (const agentId of changedParentIds) {
+        const agent = this.db.getAgent(agentId);
+        if (agent && agent.state === 'idle' && !this.hooks.isBackgroundActive(agentId)) {
+          this.broadcast('agent.updated', this.decorateAgent(agent));
+        }
+      }
+    }
   }
 
   private refreshSwarmIfAgy(engine?: Engine): void {
@@ -395,7 +448,7 @@ export class HubServer {
       ...attached,
       backgroundActive: Boolean(
         attached.backgroundActive ||
-          (agent.state === 'idle' && this.swarmBackgroundAgentIds.has(agent.id)),
+          (agent.state === 'idle' && this.observedBackgroundAgentIds.has(agent.id)),
       ),
       wakeBlockedReason: this.wakeBlockedReasons.get(agent.id) ?? null,
       sessionTitle: this.sessionTitles.get(agent.id) ?? null,
@@ -797,6 +850,7 @@ export class HubServer {
           this.lastWakeSkipKey.delete(agentId);
           this.clearSilenceTimer(agentId);
           cleanupLaunchDir(this.opts.launchDir, agentId);
+          this.subagentTracker.removeParent(agentId);
           const { agent: exited, changed } = this.db.markAgentExited(agentId, 'killed');
           if (changed && exited) {
             this.broadcast('agent.exited', {
@@ -943,9 +997,15 @@ export class HubServer {
           return;
         }
 
-        case 'swarm.detail':
-          replyOk(this.swarmWatcher.getWorkerDetail(String(p.workerId ?? '')));
+        case 'swarm.detail': {
+          const workerId = String(p.workerId ?? '');
+          replyOk(
+            workerId.startsWith('subagent:')
+              ? this.subagentTracker.getWorkerDetail(workerId)
+              : this.swarmWatcher.getWorkerDetail(workerId),
+          );
           return;
+        }
 
         case 'session.list': {
           const query = typeof p.query === 'string' ? p.query : undefined;
@@ -1292,6 +1352,7 @@ export class HubServer {
     const prevRestore = this.lastRestoreAt.get(agent.id) ?? 0;
     if (now - prevRestore < AUTO_RESTORE_THROTTLE_MS) {
       process.stderr.write(`[hub] auto-restore throttled for ${agent.id}; marking exited\n`);
+      this.subagentTracker.removeParent(agent.id);
       const { agent: exited, changed } = this.db.markAgentExited(
         agent.id,
         'auto_restore_throttled',
@@ -1313,6 +1374,7 @@ export class HubServer {
       process.stderr.write(
         `[hub] auto-restore skipped for ${agent.id}: missing cwd ${agent.cwd}\n`,
       );
+      this.subagentTracker.removeParent(agent.id);
       const { agent: exited, changed } = this.db.markAgentExited(
         agent.id,
         'auto_restore_missing_cwd',
@@ -1403,6 +1465,7 @@ export class HubServer {
       process.stderr.write(
         `[hub] auto-restore failed for ${agent.id}: ${err instanceof Error ? err.message : String(err)}\n`,
       );
+      this.subagentTracker.removeParent(agent.id);
       const { agent: exited, changed } = this.db.markAgentExited(agent.id, 'auto_restore_failed');
       if (changed && exited) {
         this.broadcast('agent.exited', {

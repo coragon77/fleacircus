@@ -12,14 +12,14 @@ import type {
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{8,}$/;
 const DEFAULT_POLL_INTERVAL_MS = 1500;
-const ACTIVITY_TAIL_BYTES = 64 * 1024;
-const DETAIL_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+export const ACTIVITY_TAIL_BYTES = 64 * 1024;
+export const DETAIL_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
 const DETAIL_BOARD_MAX_BYTES = 512 * 1024;
 const MAX_ACTIVITY_LEN = 48;
-const MAX_DETAIL_STEPS = 120;
+export const MAX_DETAIL_STEPS = 120;
 const MAX_STEP_TEXT_LEN = 4000;
 const MAX_STEP_CODE_LEN = 500;
-const DRONE_COUNT = 4;
+export const DRONE_COUNT = 4;
 
 export interface SwarmWatcherAgentRef {
   id: string;
@@ -28,6 +28,7 @@ export interface SwarmWatcherAgentRef {
 
 export interface SwarmWatcherOptions {
   getActiveAgyAgents: () => SwarmWatcherAgentRef[];
+  getUsedDroneIndices?: (parentAgentId: string) => ReadonlySet<number>;
   onChange: (workers: SwarmWorkerRecord[]) => void;
   appDataDir?: string;
   pollIntervalMs?: number;
@@ -46,7 +47,7 @@ interface RawSwarmMember {
   killed?: unknown;
 }
 
-interface ParsedMembersFile {
+export interface ParsedMembersFile {
   title: string;
   members: Array<{ name: string; raw: RawSwarmMember }>;
   mtimeMs: number;
@@ -80,21 +81,21 @@ interface WorkerMeta {
   boardPath: string;
 }
 
-function asNonEmptyString(val: unknown): string | null {
+export function asNonEmptyString(val: unknown): string | null {
   if (typeof val !== 'string') return null;
   const trimmed = val.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function isSafeId(id: string | null | undefined): id is string {
+export function isSafeId(id: string | null | undefined): id is string {
   return typeof id === 'string' && SAFE_ID_RE.test(id);
 }
 
-function statKey(st: Stats): string {
+export function statKey(st: Stats): string {
   return `${st.mtimeMs}:${st.size}:${st.ino}`;
 }
 
-function safeStat(filePath: string): Stats | null {
+export function safeStat(filePath: string): Stats | null {
   try {
     const st = statSync(filePath);
     return st.isFile() ? st : null;
@@ -103,7 +104,7 @@ function safeStat(filePath: string): Stats | null {
   }
 }
 
-function readFileTail(
+export function readFileTail(
   filePath: string,
   maxBytes: number,
   knownStat?: Stats,
@@ -144,7 +145,7 @@ function readFileTail(
   }
 }
 
-function parseJsonLines(text: string): unknown[] {
+export function parseJsonLines(text: string): unknown[] {
   const out: unknown[] = [];
   const lines = text.split(/\r?\n/);
   for (const line of lines) {
@@ -168,18 +169,18 @@ function collapseText(raw: string): string {
   return out.replace(/\s+/g, ' ').trim();
 }
 
-function truncateText(raw: string, maxLen: number): string {
+export function truncateText(raw: string, maxLen: number): string {
   const clean = collapseText(raw);
   if (clean.length <= maxLen) return clean;
   return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
-function clipBody(raw: string, maxLen: number): string {
+export function clipBody(raw: string, maxLen: number): string {
   if (raw.length <= maxLen) return raw;
   return `${raw.slice(0, maxLen - 1)}…`;
 }
 
-function unquoteJsonString(val: unknown): string {
+export function unquoteJsonString(val: unknown): string {
   if (typeof val !== 'string') return '';
   const trimmed = val.trim();
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
@@ -193,7 +194,7 @@ function unquoteJsonString(val: unknown): string {
   return trimmed;
 }
 
-function normalizeToolName(raw: string): string {
+export function normalizeToolName(raw: string): string {
   return raw.replace(/^default_api:/i, '').trim();
 }
 
@@ -243,7 +244,7 @@ function extractLastBoldHeading(thinking: string): string | null {
   return last ? truncateText(last, MAX_ACTIVITY_LEN) : null;
 }
 
-function extractActivityFromTranscriptText(text: string): string | null {
+export function extractActivityFromTranscriptText(text: string): string | null {
   const entries = parseJsonLines(text);
   for (let i = entries.length - 1; i >= 0; i--) {
     const raw = entries[i];
@@ -272,7 +273,7 @@ function extractActivityFromTranscriptText(text: string): string | null {
   return null;
 }
 
-function parseMembersJson(text: string, mtimeMs: number): ParsedMembersFile | null {
+export function parseMembersJson(text: string, mtimeMs: number): ParsedMembersFile | null {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -347,7 +348,7 @@ function extractToolCode(calls: RawToolCall[]): string | null {
   return null;
 }
 
-function toTranscriptStep(raw: unknown, fallbackIndex: number): SwarmTranscriptStep | null {
+export function toTranscriptStep(raw: unknown, fallbackIndex: number): SwarmTranscriptStep | null {
   if (!raw || typeof raw !== 'object') return null;
   const entry = raw as RawTranscriptEntry;
   const stepIndex =
@@ -459,6 +460,21 @@ function buildSignature(workers: SwarmWorkerRecord[]): string {
   );
 }
 
+export function chooseFreeDroneIndex(used: Iterable<number>, startIdx: number): number {
+  const usedSet = used instanceof Set ? used : new Set(used);
+  let chosen = startIdx % DRONE_COUNT;
+  if (usedSet.size < DRONE_COUNT) {
+    for (let offset = 0; offset < DRONE_COUNT; offset++) {
+      const candidate = (startIdx + offset) % DRONE_COUNT;
+      if (!usedSet.has(candidate)) {
+        chosen = candidate;
+        break;
+      }
+    }
+  }
+  return chosen;
+}
+
 /**
  * Strictly read-only watcher over antigravity swarm state (`members.json`, `board.jsonl`,
  * and per-worker `transcript.jsonl` tails) for active `agy` agents with known `sessionId`.
@@ -509,6 +525,24 @@ export class SwarmWatcher {
 
   listWorkers(): SwarmWorkerRecord[] {
     return this.workers.map((w) => ({ ...w }));
+  }
+
+  /** Return conversationIds of all currently active swarm workers (used to dedupe subagents). */
+  listConversationIds(): Set<string> {
+    const out = new Set<string>();
+    for (const w of this.workers) {
+      if (w.conversationId) out.add(w.conversationId);
+    }
+    return out;
+  }
+
+  /** Return drone indices currently occupied by active swarm workers for `parentAgentId`. */
+  getUsedDroneIndices(parentAgentId: string): Set<number> {
+    const out = new Set<number>();
+    for (const w of this.workers) {
+      if (w.parentAgentId === parentAgentId) out.add(w.droneIndex);
+    }
+    return out;
   }
 
   refreshNow(): SwarmWorkerRecord[] {
@@ -705,20 +739,15 @@ export class SwarmWatcher {
       if (!activeSet.has(name)) assigned.delete(name);
     }
     const used = new Set<number>(assigned.values());
+    const externalUsed = this.opts.getUsedDroneIndices?.(parentId);
+    if (externalUsed) {
+      for (const idx of externalUsed) used.add(idx);
+    }
     let nextIdx = this.droneNextIdx.get(parentId) ?? 0;
 
     for (const name of sortedNames) {
       if (assigned.has(name)) continue;
-      let chosen = nextIdx % DRONE_COUNT;
-      if (used.size < DRONE_COUNT) {
-        for (let offset = 0; offset < DRONE_COUNT; offset++) {
-          const candidate = (nextIdx + offset) % DRONE_COUNT;
-          if (!used.has(candidate)) {
-            chosen = candidate;
-            break;
-          }
-        }
-      }
+      const chosen = chooseFreeDroneIndex(used, nextIdx);
       assigned.set(name, chosen);
       used.add(chosen);
       nextIdx = (chosen + 1) % DRONE_COUNT;

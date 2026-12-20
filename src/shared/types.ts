@@ -125,7 +125,10 @@ export type HookEventKind =
   | 'turn_end'
   | 'state_update'
   | 'mail_ack'
-  | 'orientation_ack';
+  | 'orientation_ack'
+  | 'subagent_start'
+  | 'subagent_activity'
+  | 'subagent_stop';
 
 export type StopReason = 'normal' | 'cancelled' | 'error';
 
@@ -154,6 +157,16 @@ export interface HookPayload {
   title?: string;
   /** Optional first-line user prompt preview (<= 200 chars) captured on turn start. */
   promptPreview?: string;
+  /** Child conversation/agent ID for `subagent_*` events (distinct from parent's `sessionId`). */
+  subagentId?: string;
+  /** Parent session/conversation ID owning this subagent (e.g. `rootConversationId` or `sender=<uuid>`). */
+  parentSessionId?: string;
+  /** Optional child transcript path on disk for activity/role/detail reading. */
+  transcriptPath?: string;
+  /** Optional display role/type hint reported directly by an engine hook (e.g. Claude `agent_type`). */
+  subagentRole?: string;
+  /** Optional display name hint reported directly by an engine hook. */
+  subagentName?: string;
 }
 
 export interface HookReply {
