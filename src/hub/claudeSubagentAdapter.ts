@@ -1,8 +1,8 @@
-import { closeSync, openSync, readSync, readdirSync } from 'node:fs';
+import { closeSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import type { SwarmTranscriptStep } from '../shared/types.js';
+import type { SwarmTranscriptStep, SwarmWorkerState } from '../shared/types.js';
 import { formatToolActivity } from './hooks.js';
 import type {
   SubagentActivityResult,
@@ -55,6 +55,22 @@ interface CachedHeadPrompt {
   ino: number;
   minSize: number;
   step: SwarmTranscriptStep | null;
+}
+
+interface ReadMetaResult {
+  raw: RawMetaJson | null;
+  mtimeMs: number;
+}
+
+type TeamConfigReadResult =
+  | { status: 'ok'; config: ParsedTeamConfig }
+  | { status: 'missing' }
+  | { status: 'unreadable'; lastGood: ParsedTeamConfig | null };
+
+interface CachedTeamConfigEntry {
+  key: string;
+  result: TeamConfigReadResult;
+  lastGood: ParsedTeamConfig | null;
 }
 
 interface RawMetaJson {
@@ -678,8 +694,9 @@ function matchTeamMember(
  * - validates `transcriptPath` safely and discovers `subagents/<subdir>/agent-<id>.jsonl`
  *   (e.g. `subagents/workflows/`) via a bounded 1-level scan,
  * - enriches names/roles/models/teamName/worktree/finished from sibling `agent-<id>.meta.json`
- *   and stat-cached `~/.claude/teams/<team>/config.json` (reaping deleted/inactive teammates
- *   after observation or startup grace),
+ *   and stat-cached `~/.claude/teams/<team>/config.json` (treating `isActive: false` as parked
+ *   `waiting`, skipping reap on unreadable/torn config reads, and reaping only on missing config
+ *   or absent member after observation or startup grace),
  * - reverse-scans multi-MB 2.1.334 subagent JSONLs in 256 KB chunks while skipping 220 KB
  *   `api-request-*` noise rows before `JSON.parse` and recovering the initial `Prompt` from head.
  */
@@ -692,8 +709,8 @@ export function createClaudeSubagentAdapter(
     opts.teamStartupGraceMs !== undefined ? opts.teamStartupGraceMs : DEFAULT_TEAM_STARTUP_GRACE_MS;
   const now = opts.now ?? Date.now;
 
-  const metaCache = new Map<string, CachedEntry<RawMetaJson | null>>();
-  const teamCache = new Map<string, CachedEntry<ParsedTeamConfig | null>>();
+  const metaCache = new Map<string, CachedEntry<ReadMetaResult>>();
+  const teamCache = new Map<string, CachedTeamConfigEntry>();
   const activityCache = new Map<string, CachedEntry<SubagentActivityResult>>();
   const headPromptCache = new Map<string, CachedHeadPrompt>();
   const discoveredPathCache = new Map<string, string>();
@@ -755,7 +772,7 @@ export function createClaudeSubagentAdapter(
     return deriveMetaPath(entry.transcriptPath);
   }
 
-  function readMetaCached(metaPath: string): RawMetaJson | null {
+  function readMetaCached(metaPath: string): ReadMetaResult | null {
     const stat = safeStat(metaPath);
     if (!stat) {
       metaCache.delete(metaPath);
@@ -778,55 +795,83 @@ export function createClaudeSubagentAdapter(
         parsed = null;
       }
     }
-    metaCache.set(metaPath, { key, value: parsed });
-    return parsed;
+    const value: ReadMetaResult = { raw: parsed, mtimeMs: stat.mtimeMs };
+    metaCache.set(metaPath, { key, value });
+    return value;
   }
 
-  function readTeamConfigCached(teamName: string): ParsedTeamConfig | null {
-    if (!isSafeTeamName(teamName)) return null;
+  function readTeamConfigCached(teamName: string): TeamConfigReadResult {
+    if (!isSafeTeamName(teamName)) {
+      return { status: 'unreadable', lastGood: null };
+    }
     const configPath = join(claudeHomeDir, 'teams', teamName, 'config.json');
-    const stat = safeStat(configPath);
-    if (!stat) {
-      teamCache.delete(configPath);
-      return null;
-    }
-    const key = statKey(stat);
     const cached = teamCache.get(configPath);
-    if (cached && cached.key === key) {
-      return cached.value;
+    const prevGood = cached?.lastGood ?? null;
+
+    let stat: Stats;
+    try {
+      stat = statSync(configPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        teamCache.delete(configPath);
+        return { status: 'missing' };
+      }
+      return { status: 'unreadable', lastGood: prevGood };
     }
+
+    if (!stat.isFile()) {
+      return { status: 'unreadable', lastGood: prevGood };
+    }
+
+    const key = statKey(stat);
+    if (cached && cached.key === key) {
+      return cached.result;
+    }
+
     const read = readFileTail(configPath, TEAM_CONFIG_MAX_BYTES, stat);
-    let parsed: ParsedTeamConfig | null = null;
-    if (read && !read.truncated) {
-      try {
-        const obj: unknown = JSON.parse(read.text);
-        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-          const rec = obj as { name?: unknown; members?: unknown };
+    if (!read) {
+      return { status: 'unreadable', lastGood: prevGood };
+    }
+    if (read.truncated) {
+      const result: TeamConfigReadResult = { status: 'unreadable', lastGood: prevGood };
+      teamCache.set(configPath, { key, result, lastGood: prevGood });
+      return result;
+    }
+
+    try {
+      const obj: unknown = JSON.parse(read.text);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        const rec = obj as { name?: unknown; members?: unknown };
+        if (Array.isArray(rec.members)) {
           const members: ParsedTeamMember[] = [];
-          if (Array.isArray(rec.members)) {
-            for (const m of rec.members) {
-              if (!m || typeof m !== 'object') continue;
-              const rawMember = m as RawTeamMember;
-              members.push({
-                agentId: asNonEmptyString(rawMember.agentId),
-                name: asNonEmptyString(rawMember.name),
-                agentType: asNonEmptyString(rawMember.agentType),
-                model: normalizeClaudeModel(rawMember.model),
-                isActive: typeof rawMember.isActive === 'boolean' ? rawMember.isActive : null,
-              });
-            }
+          for (const m of rec.members) {
+            if (!m || typeof m !== 'object') continue;
+            const rawMember = m as RawTeamMember;
+            members.push({
+              agentId: asNonEmptyString(rawMember.agentId),
+              name: asNonEmptyString(rawMember.name),
+              agentType: asNonEmptyString(rawMember.agentType),
+              model: normalizeClaudeModel(rawMember.model),
+              isActive: typeof rawMember.isActive === 'boolean' ? rawMember.isActive : null,
+            });
           }
-          parsed = {
+          const config: ParsedTeamConfig = {
             name: asNonEmptyString(rec.name),
             members,
           };
+          const result: TeamConfigReadResult = { status: 'ok', config };
+          teamCache.set(configPath, { key, result, lastGood: config });
+          return result;
         }
-      } catch {
-        parsed = null;
       }
+    } catch {
+      /* torn/corrupt JSON write -> fall through to unreadable */
     }
-    teamCache.set(configPath, { key, value: parsed });
-    return parsed;
+
+    const result: TeamConfigReadResult = { status: 'unreadable', lastGood: prevGood };
+    teamCache.set(configPath, { key, result, lastGood: prevGood });
+    return result;
   }
 
   function readHeadPromptCached(filePath: string, stat: Stats): SwarmTranscriptStep | null {
@@ -870,10 +915,13 @@ export function createClaudeSubagentAdapter(
 
   function inspectMetaAndTeam(entry: TrackedSubagentEntry): {
     meta: SubagentMetadata | null;
+    state: SwarmWorkerState | undefined;
     finished: boolean | undefined;
   } {
     const metaPath = resolveMetaPath(entry);
-    const rawMeta = metaPath ? readMetaCached(metaPath) : null;
+    const metaRead = metaPath ? readMetaCached(metaPath) : null;
+    const rawMeta = metaRead?.raw ?? null;
+    const metaMtimeMs = metaRead?.mtimeMs ?? 0;
 
     const metaName = asNonEmptyString(rawMeta?.name);
     const metaDescription = asNonEmptyString(rawMeta?.description);
@@ -885,12 +933,18 @@ export function createClaudeSubagentAdapter(
 
     const entryTeam = isSafeTeamName(entry.teamName) ? entry.teamName : null;
     const candidateTeam = entryTeam ?? metaTeam ?? parsedId?.teamName ?? null;
-    const teamConfig = candidateTeam ? readTeamConfigCached(candidateTeam) : null;
+    const teamResult = candidateTeam ? readTeamConfigCached(candidateTeam) : null;
+    const effectiveTeamConfig =
+      teamResult?.status === 'ok'
+        ? teamResult.config
+        : teamResult?.status === 'unreadable'
+          ? teamResult.lastGood
+          : null;
 
     const matchedMember =
-      teamConfig && candidateTeam
+      effectiveTeamConfig && candidateTeam
         ? matchTeamMember(
-            teamConfig.members,
+            effectiveTeamConfig.members,
             candidateTeam,
             entry,
             metaName,
@@ -900,26 +954,42 @@ export function createClaudeSubagentAdapter(
         : null;
 
     let teamFinished = false;
-    if (candidateTeam) {
-      if (teamConfig && matchedMember) {
-        observedTeamEntries.add(entry.id);
-        if (matchedMember.isActive === false) {
-          teamFinished = true;
+    let teamState: SwarmWorkerState | undefined;
+    if (candidateTeam && teamResult) {
+      if (teamResult.status === 'ok') {
+        if (matchedMember) {
+          observedTeamEntries.add(entry.id);
+          if (matchedMember.isActive === false) {
+            teamState = 'waiting';
+          }
+        } else {
+          const pastGrace = now() - entry.startedAt >= teamStartupGraceMs;
+          if (observedTeamEntries.has(entry.id) || pastGrace) {
+            teamFinished = true;
+          }
         }
-      } else {
+      } else if (teamResult.status === 'missing') {
         const pastGrace = now() - entry.startedAt >= teamStartupGraceMs;
         if (observedTeamEntries.has(entry.id) || pastGrace) {
           teamFinished = true;
         }
       }
+      // status === 'unreadable': skip reap decision completely and keep lastGood metadata.
     }
 
-    const metaFinished = typeof rawMeta?.finished === 'boolean' ? rawMeta.finished : undefined;
+    const metaFinished =
+      rawMeta?.finished === true
+        ? metaMtimeMs >= entry.lastHookAt
+          ? true
+          : undefined
+        : rawMeta?.finished === false
+          ? false
+          : undefined;
     const finished =
       metaFinished === true || teamFinished ? true : metaFinished === false ? false : undefined;
 
     if (!rawMeta && !matchedMember && !parsedId && finished === undefined) {
-      return { meta: null, finished: undefined };
+      return { meta: null, state: teamState, finished: undefined };
     }
 
     const isTeammate =
@@ -945,7 +1015,7 @@ export function createClaudeSubagentAdapter(
     const name = bestRawName ? truncateText(bestRawName, MAX_SUBAGENT_NAME_LEN) : null;
     const role = matchedMember?.agentType ?? metaRole ?? (isTeammate ? 'teammate' : null);
     const model = matchedMember?.model ?? metaModel ?? null;
-    const teamName = teamConfig?.name ?? candidateTeam ?? null;
+    const teamName = effectiveTeamConfig?.name ?? candidateTeam ?? null;
 
     const result: SubagentMetadata = {
       name,
@@ -960,7 +1030,7 @@ export function createClaudeSubagentAdapter(
     if (finished !== undefined) {
       result.finished = finished;
     }
-    return { meta: result, finished };
+    return { meta: result, state: teamState, finished };
   }
 
   function pruneMap<T>(cache: Map<string, T>, keep: Set<string>): void {
@@ -977,22 +1047,30 @@ export function createClaudeSubagentAdapter(
     },
 
     readActivity(entry) {
-      const { finished } = inspectMetaAndTeam(entry);
+      const { state, finished } = inspectMetaAndTeam(entry);
+      const overlay = (base: SubagentActivityResult): SubagentActivityResult => {
+        if (state === undefined && finished === undefined) return base;
+        const out: SubagentActivityResult = { ...base };
+        if (state !== undefined) out.state = state;
+        if (finished !== undefined) out.finished = finished;
+        return out;
+      };
+
       const transcriptPath = resolveEffectiveTranscriptPath(entry);
       if (!transcriptPath) {
-        return { activity: null, model: null, finished, mtimeMs: 0 };
+        return overlay({ activity: null, model: null, mtimeMs: 0 });
       }
 
       const stat = safeStat(transcriptPath);
       if (!stat) {
         activityCache.delete(transcriptPath);
-        return { activity: null, model: null, finished, mtimeMs: 0 };
+        return overlay({ activity: null, model: null, mtimeMs: 0 });
       }
 
       const key = statKey(stat);
       const cached = activityCache.get(transcriptPath);
       if (cached && cached.key === key) {
-        return finished !== undefined ? { ...cached.value, finished } : cached.value;
+        return overlay(cached.value);
       }
 
       let activity: string | null = null;
@@ -1023,7 +1101,7 @@ export function createClaudeSubagentAdapter(
         mtimeMs: stat.mtimeMs,
       };
       activityCache.set(transcriptPath, { key, value: baseResult });
-      return finished !== undefined ? { ...baseResult, finished } : baseResult;
+      return overlay(baseResult);
     },
 
     readTranscript(entry, maxSteps): SubagentTranscriptResult {

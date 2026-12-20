@@ -785,6 +785,12 @@ export class SubagentTracker {
       if (act && act.mtimeMs > entry.lastActivityMtimeMs) {
         entry.lastActivityMtimeMs = act.mtimeMs;
       }
+      if (act?.state) {
+        entry.state = act.state;
+        if (entry.isTeammate && entry.state === 'waiting') {
+          entry.activity = 'Idle';
+        }
+      }
 
       if (meta?.finished === true || act?.finished === true) {
         if (this.deleteEntry(id, false)) removedVisible = true;
@@ -952,7 +958,7 @@ export class SubagentTracker {
     if (act.state) {
       entry.state = act.state;
     }
-    if (entry.isTeammate && entry.state === 'waiting' && entry.hookActivity === 'Idle') {
+    if (entry.isTeammate && entry.state === 'waiting') {
       entry.activity = 'Idle';
     } else if (entry.hookActivity && entry.hookActivityAt >= act.mtimeMs) {
       entry.activity = entry.hookActivity;

@@ -12,10 +12,15 @@ import {
 import { HubDb } from '../src/hub/db.js';
 import { HookServer } from '../src/hub/hooks.js';
 import { HubServer } from '../src/hub/server.js';
-import type { TrackedSubagentEntry } from '../src/hub/subagentTracker.js';
+import { SubagentTracker, type TrackedSubagentEntry } from '../src/hub/subagentTracker.js';
 import { PtydServer } from '../src/ptyd/server.js';
 import { NdjsonClient } from '../src/shared/protocol.js';
-import type { HookPayload, HubSnapshot, SwarmWorkerDetail } from '../src/shared/types.js';
+import type {
+  AgentRecord,
+  HookPayload,
+  HubSnapshot,
+  SwarmWorkerDetail,
+} from '../src/shared/types.js';
 
 const execFileAsync = promisify(execFile);
 const RESOURCES_DIR = resolve(process.cwd(), 'resources');
@@ -433,7 +438,7 @@ describe('createClaudeSubagentAdapter', () => {
     }
   });
 
-  it('reaps teammates on team config deletion, member removal, or isActive: false while honoring startup grace (R1)', () => {
+  it('treats isActive: false as parked waiting (not finished) and reaps only on config deletion or member removal while honoring startup grace (R1)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'fc-claude-r1-'));
     try {
       const claudeHome = join(dir, 'claude-home');
@@ -495,11 +500,13 @@ describe('createClaudeSubagentAdapter', () => {
         startedAt: nowMs,
       });
 
-      // First observation: both alive
+      // First observation: both alive and neither forced to waiting
       assert.notEqual(adapter.resolveMetadata?.(aliceEntry)?.finished, true);
+      assert.equal(adapter.readActivity(aliceEntry).state, undefined);
       assert.notEqual(adapter.resolveMetadata?.(carolEntry)?.finished, true);
+      assert.equal(adapter.readActivity(carolEntry).state, undefined);
 
-      // 2a. Setting alice isActive: false immediately reports finished: true (even 1 s after start)
+      // 2a. Setting alice isActive: false means idle/parked — NEVER reaps, surfaces waiting (IDLE)
       nowMs += 1_000;
       writeFileSync(
         gammaCfg,
@@ -514,11 +521,83 @@ describe('createClaudeSubagentAdapter', () => {
       );
       const t1 = new Date(Date.now() + 2000);
       utimesSync(gammaCfg, t1, t1);
-      assert.equal(adapter.resolveMetadata?.(aliceEntry)?.finished, true);
-      assert.equal(adapter.readActivity(aliceEntry).finished, true);
+      assert.notEqual(adapter.resolveMetadata?.(aliceEntry)?.finished, true);
+      const aliceIdleAct = adapter.readActivity(aliceEntry);
+      assert.notEqual(aliceIdleAct.finished, true);
+      assert.equal(aliceIdleAct.state, 'waiting');
       assert.notEqual(adapter.resolveMetadata?.(carolEntry)?.finished, true);
+      assert.equal(adapter.readActivity(carolEntry).state, undefined);
 
-      // 2b. Removing alice from members[] still reports finished: true; carol stays alive
+      // Tracker integration: isActive: false parks teammate in waiting/IDLE instead of deleting
+      const tracker = new SubagentTracker({
+        adapters: [adapter],
+        pollIntervalMs: 0,
+        showDelayMs: 0,
+        now: () => nowMs,
+        onChange: () => {},
+      });
+      const parentAgent: AgentRecord = {
+        id: 'molly',
+        name: 'Molly',
+        engine: 'claude',
+        model: 'claude-opus-4-6',
+        cwd: dir,
+        seat: 0,
+        skin: 0,
+        state: 'working',
+        atPrompt: false,
+        detached: false,
+        pid: 1234,
+        sessionId: '11111111-1111-4111-8111-111111111111',
+        createdAt: nowMs,
+        updatedAt: nowMs,
+        stateChangedAt: nowMs,
+        waitingOn: [],
+      };
+      tracker.handleHookEvent(parentAgent, {
+        agentId: 'molly',
+        engine: 'claude',
+        event: 'subagent_start',
+        subagentId: aliceEntry.subagentId,
+        subagentName: 'alice',
+        subagentTeam: 'gamma',
+      });
+      let parked = tracker.listWorkers().find((w) => w.conversationId === aliceEntry.subagentId);
+      assert.ok(parked);
+      assert.equal(parked.state, 'waiting');
+      assert.equal(parked.phase, 'IDLE');
+      assert.equal(parked.activity, 'Idle');
+
+      // Flipping alice back to isActive: true clears the waiting override
+      writeFileSync(
+        gammaCfg,
+        JSON.stringify({
+          name: 'gamma',
+          members: [
+            { agentId: 'alice@gamma', name: 'alice', agentType: 'reviewer', isActive: true },
+            { agentId: 'carol@gamma', name: 'carol', agentType: 'tester', isActive: true },
+          ],
+        }),
+        'utf8',
+      );
+      const t1b = new Date(Date.now() + 3000);
+      utimesSync(gammaCfg, t1b, t1b);
+      assert.equal(adapter.readActivity(aliceEntry).state, undefined);
+      tracker.handleHookEvent(parentAgent, {
+        agentId: 'molly',
+        engine: 'claude',
+        event: 'subagent_activity',
+        subagentId: aliceEntry.subagentId,
+        subagentState: 'working',
+        tool: 'Read',
+        detail: 'server.ts',
+      });
+      parked = tracker.listWorkers().find((w) => w.conversationId === aliceEntry.subagentId);
+      assert.equal(parked?.state, 'working');
+      assert.equal(parked?.phase, 'RUNNING');
+      tracker.stop();
+
+      // 2b. Removing alice from members[] reports finished: true; carol stays alive
       writeFileSync(
         gammaCfg,
         JSON.stringify({
@@ -532,10 +611,246 @@ describe('createClaudeSubagentAdapter', () => {
       assert.equal(adapter.resolveMetadata?.(aliceEntry)?.finished, true);
       assert.notEqual(adapter.resolveMetadata?.(carolEntry)?.finished, true);
 
-      // 2c. Deleting config.json immediately reaps observed carol (no 15 s wait!)
+      // 2c. Deleting config.json (ENOENT) immediately reaps observed carol (no 15 s wait!)
       rmSync(gammaCfg);
       assert.equal(adapter.resolveMetadata?.(carolEntry)?.finished, true);
       assert.equal(adapter.readActivity(carolEntry).finished, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not reap an observed teammate on torn/corrupt or oversize team config.json', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-claude-unreadable-cfg-'));
+    try {
+      const claudeHome = join(dir, 'claude-home');
+      const gammaDir = join(claudeHome, 'teams', 'delta');
+      const gammaCfg = join(gammaDir, 'config.json');
+      mkdirSync(gammaDir, { recursive: true });
+      writeFileSync(
+        gammaCfg,
+        JSON.stringify({
+          name: 'delta',
+          members: [
+            {
+              agentId: 'dana@delta',
+              name: 'Dana',
+              agentType: 'reviewer',
+              model: 'claude-sonnet-4-6',
+              isActive: true,
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      let nowMs = 300_000;
+      const adapter = createClaudeSubagentAdapter({
+        claudeHomeDir: claudeHome,
+        teamStartupGraceMs: 15_000,
+        now: () => nowMs,
+      });
+
+      const danaEntry = makeTrackedEntry({
+        id: 'subagent:molly:adana-0011223344556677',
+        subagentId: 'adana-0011223344556677',
+        name: 'Dana',
+        teamName: 'delta',
+        isTeammate: true,
+        startedAt: nowMs,
+      });
+
+      // Observe valid config first
+      const initialMeta = adapter.resolveMetadata?.(danaEntry);
+      assert.equal(initialMeta?.name, 'Dana');
+      assert.equal(initialMeta?.role, 'reviewer');
+      assert.equal(initialMeta?.model, 'claude-sonnet-4-6');
+      assert.notEqual(initialMeta?.finished, true);
+
+      // Advance past startup grace to prove unreadable config STILL never reaps
+      nowMs += 30_000;
+
+      // 1. Torn/corrupt JSON mid-write
+      writeFileSync(gammaCfg, '{"name":"delta","members":[{"agentId":"dana@delta"', 'utf8');
+      const t1 = new Date(Date.now() + 2000);
+      utimesSync(gammaCfg, t1, t1);
+      const tornMeta = adapter.resolveMetadata?.(danaEntry);
+      assert.notEqual(tornMeta?.finished, true);
+      assert.equal(tornMeta?.name, 'Dana');
+      assert.equal(tornMeta?.role, 'reviewer');
+      assert.notEqual(adapter.readActivity(danaEntry).finished, true);
+
+      // 2. Truncated 0-byte file mid-rewrite
+      writeFileSync(gammaCfg, '', 'utf8');
+      const t2 = new Date(Date.now() + 4000);
+      utimesSync(gammaCfg, t2, t2);
+      assert.notEqual(adapter.resolveMetadata?.(danaEntry)?.finished, true);
+      assert.notEqual(adapter.readActivity(danaEntry).finished, true);
+
+      // 3. Oversize > 256 KB config.json
+      writeFileSync(
+        gammaCfg,
+        JSON.stringify({
+          name: 'delta',
+          padding: 'x'.repeat(300 * 1024),
+          members: [{ agentId: 'dana@delta', name: 'Dana', isActive: true }],
+        }),
+        'utf8',
+      );
+      const t3 = new Date(Date.now() + 6000);
+      utimesSync(gammaCfg, t3, t3);
+      assert.notEqual(adapter.resolveMetadata?.(danaEntry)?.finished, true);
+      assert.notEqual(adapter.readActivity(danaEntry).finished, true);
+
+      // 4. Genuine deletion (ENOENT) still reaps cleanly
+      rmSync(gammaCfg);
+      assert.equal(adapter.resolveMetadata?.(danaEntry)?.finished, true);
+      assert.equal(adapter.readActivity(danaEntry).finished, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores stale .meta.json finished: true older than entry.lastHookAt while honoring fresh finished: true and team deletion', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-claude-stale-meta-'));
+    try {
+      const claudeHome = join(dir, 'claude-home');
+      const subagentsDir = join(dir, 'projects', 'proj', 'sess', 'subagents');
+      mkdirSync(subagentsDir, { recursive: true });
+
+      const baseNow = Date.now();
+      const nowMs = baseNow;
+      const adapter = createClaudeSubagentAdapter({
+        claudeHomeDir: claudeHome,
+        teamStartupGraceMs: 15_000,
+        now: () => nowMs,
+      });
+
+      // Async subagent previously finished and left finished: true with an older mtime
+      const resumedId = 'aresumed-0123456789abcdef';
+      const resumedTranscript = join(subagentsDir, `agent-${resumedId}.jsonl`);
+      const resumedMeta = join(subagentsDir, `agent-${resumedId}.meta.json`);
+      writeFileSync(
+        resumedMeta,
+        JSON.stringify({
+          agentType: 'Explore',
+          description: 'Resumed async audit',
+          finished: true,
+        }),
+        'utf8',
+      );
+      const staleTime = new Date(baseNow - 10_000);
+      utimesSync(resumedMeta, staleTime, staleTime);
+
+      // Resumed entry has lastHookAt newer than stale .meta.json mtimeMs
+      const resumedEntry = makeTrackedEntry({
+        id: `subagent:molly:${resumedId}`,
+        subagentId: resumedId,
+        transcriptPath: resumedTranscript,
+        startedAt: baseNow,
+        lastHookAt: baseNow,
+      });
+      assert.notEqual(adapter.resolveMetadata?.(resumedEntry)?.finished, true);
+      assert.equal(adapter.resolveMetadata?.(resumedEntry)?.role, 'Explore');
+      assert.notEqual(adapter.readActivity(resumedEntry).finished, true);
+
+      // Through SubagentTracker, the resumed drone stays visible and is not hidden on promote/refresh
+      const tracker = new SubagentTracker({
+        adapters: [adapter],
+        pollIntervalMs: 0,
+        showDelayMs: 0,
+        now: () => nowMs,
+        onChange: () => {},
+      });
+      const parentAgent: AgentRecord = {
+        id: 'molly',
+        name: 'Molly',
+        engine: 'claude',
+        model: 'claude-opus-4-6',
+        cwd: dir,
+        seat: 0,
+        skin: 0,
+        state: 'working',
+        atPrompt: false,
+        detached: false,
+        pid: 1234,
+        sessionId: '11111111-1111-4111-8111-111111111111',
+        createdAt: baseNow,
+        updatedAt: baseNow,
+        stateChangedAt: baseNow,
+        waitingOn: [],
+      };
+      tracker.handleHookEvent(parentAgent, {
+        agentId: 'molly',
+        engine: 'claude',
+        event: 'subagent_start',
+        subagentId: resumedId,
+        transcriptPath: resumedTranscript,
+      });
+      assert.equal(tracker.listWorkers().length, 1);
+      tracker.refreshNow();
+      assert.equal(tracker.listWorkers().length, 1);
+
+      // Once .meta.json is freshly written (mtimeMs >= lastHookAt) with finished: true -> reaped!
+      writeFileSync(
+        resumedMeta,
+        JSON.stringify({
+          agentType: 'Explore',
+          description: 'Resumed async audit',
+          finished: true,
+        }),
+        'utf8',
+      );
+      const freshTime = new Date(baseNow + 2_000);
+      utimesSync(resumedMeta, freshTime, freshTime);
+      assert.equal(adapter.resolveMetadata?.(resumedEntry)?.finished, true);
+      assert.equal(adapter.readActivity(resumedEntry).finished, true);
+      tracker.refreshNow();
+      assert.deepEqual(tracker.listWorkers(), []);
+      tracker.stop();
+
+      // Team-config reaping (ENOENT / member absent) remains unaffected by stale .meta.json mtimeMs
+      const teamDir = join(claudeHome, 'teams', 'epsilon');
+      const teamCfg = join(teamDir, 'config.json');
+      mkdirSync(teamDir, { recursive: true });
+      writeFileSync(
+        teamCfg,
+        JSON.stringify({
+          name: 'epsilon',
+          members: [{ agentId: 'eve@epsilon', name: 'eve', isActive: true }],
+        }),
+        'utf8',
+      );
+      const eveId = 'aeve-fedcba9876543210';
+      const eveMeta = join(subagentsDir, `agent-${eveId}.meta.json`);
+      writeFileSync(
+        eveMeta,
+        JSON.stringify({
+          name: 'eve',
+          teamName: 'epsilon',
+          taskKind: 'in_process_teammate',
+          finished: true,
+        }),
+        'utf8',
+      );
+      utimesSync(eveMeta, staleTime, staleTime);
+
+      const eveEntry = makeTrackedEntry({
+        id: `subagent:molly:${eveId}`,
+        subagentId: eveId,
+        transcriptPath: join(subagentsDir, `agent-${eveId}.jsonl`),
+        name: 'eve',
+        teamName: 'epsilon',
+        isTeammate: true,
+        startedAt: baseNow,
+        lastHookAt: baseNow,
+      });
+      // Stale meta finished: true ignored while team member is present
+      assert.notEqual(adapter.resolveMetadata?.(eveEntry)?.finished, true);
+      // Deleting team config.json reaps immediately despite stale meta mtimeMs
+      rmSync(teamCfg);
+      assert.equal(adapter.resolveMetadata?.(eveEntry)?.finished, true);
+      assert.equal(adapter.readActivity(eveEntry).finished, true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1264,8 +1579,27 @@ describe('Claude subagents & teammates end-to-end through HubServer', () => {
       assert.equal(bgDetail.steps[1]?.label, 'Handback');
       assert.equal(bgDetail.steps[1]?.text, 'Hooks look clean.');
 
-      // 2. B2: Per-turn SubagentStop on Alice parks her in place (waiting / IDLE, same droneIndex),
-      //    and subsequent TeammateIdle keeps the exact same drone!
+      // 2. B2: Per-turn [TeammateInit] Stop sets isActive: false + SubagentStop parks Alice in place
+      //    (waiting / IDLE, same droneIndex), and subsequent TeammateIdle keeps the exact same drone!
+      const alphaCfg = join(claudeHome, 'teams', 'alpha', 'config.json');
+      writeFileSync(
+        alphaCfg,
+        JSON.stringify({
+          name: 'alpha',
+          members: [
+            {
+              agentId: 'alice@alpha',
+              name: 'Alice',
+              agentType: 'reviewer',
+              model: 'claude-sonnet-4-6',
+              isActive: false,
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const idleTs = new Date(Date.now() + 1000);
+      utimesSync(alphaCfg, idleTs, idleTs);
       await runClaudeHook(
         'SubagentStop',
         {
@@ -1418,7 +1752,25 @@ describe('Claude subagents & teammates end-to-end through HubServer', () => {
         true,
       );
 
-      // 5. Teammate wakes via PreToolUse -> flips back to working / RUNNING
+      // 5. Teammate's next query sets isActive: true and PreToolUse flips back to working / RUNNING
+      writeFileSync(
+        alphaCfg,
+        JSON.stringify({
+          name: 'alpha',
+          members: [
+            {
+              agentId: 'alice@alpha',
+              name: 'Alice',
+              agentType: 'reviewer',
+              model: 'claude-sonnet-4-6',
+              isActive: true,
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const awakeTs = new Date(Date.now() + 3000);
+      utimesSync(alphaCfg, awakeTs, awakeTs);
       await runClaudeHook(
         'PreToolUse',
         {
