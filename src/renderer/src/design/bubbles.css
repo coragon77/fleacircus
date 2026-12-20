@@ -1,0 +1,121 @@
+/* Crisp DOM-overlay live activity speech bubbles above working agents on the office floor. */
+
+.bubble-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 2;
+}
+
+.activity-bubble {
+  position: absolute;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 196px;
+  padding: 3px 8px 3px 7px;
+  background: var(--fg, #fff8e7);
+  color: var(--ink, #2d2c3f);
+  border: 1.5px solid var(--ink, #2d2c3f);
+  border-radius: 4px;
+  box-shadow: 0 2px 6px rgba(13, 9, 18, 0.45);
+  font-family: var(--font-mono, "JetBrains Mono", monospace);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+  animation: activity-bubble-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Crisp pixel pointer tail pointing down toward the character's head */
+.activity-bubble::before,
+.activity-bubble::after {
+  content: "";
+  position: absolute;
+  left: calc(50% + var(--tail-offset, 0px));
+  transform: translateX(-50%);
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.activity-bubble::before {
+  top: 100%;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-top: 5px solid var(--ink, #2d2c3f);
+}
+
+.activity-bubble::after {
+  top: calc(100% - 1.5px);
+  border-left: 3.5px solid transparent;
+  border-right: 3.5px solid transparent;
+  border-top: 4px solid var(--fg, #fff8e7);
+}
+
+.activity-bubble-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 1px;
+  background: var(--lemon, #dcab3c);
+  box-shadow: 0 0 0 1px rgba(45, 44, 63, 0.35);
+  animation: activity-dot-breathe 2.4s ease-in-out infinite;
+}
+
+.activity-bubble.is-swarm {
+  background: var(--surface, #231a2c);
+  color: #c8f0f7;
+  border-color: var(--sky, #4f9faf);
+}
+
+.activity-bubble.is-swarm::before {
+  border-top-color: var(--sky, #4f9faf);
+}
+
+.activity-bubble.is-swarm::after {
+  border-top-color: var(--surface, #231a2c);
+}
+
+.activity-bubble.is-swarm .activity-bubble-dot {
+  background: var(--sky-plate, #6ab8c8);
+  box-shadow: 0 0 0 1px rgba(20, 14, 25, 0.55);
+}
+
+.activity-bubble-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@keyframes activity-bubble-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
+@keyframes activity-dot-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.48;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .activity-bubble,
+  .activity-bubble-dot {
+    animation: none;
+  }
+}

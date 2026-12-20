@@ -1,0 +1,60 @@
+{
+  "name": "fleacircus",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/src/electron/main.js",
+  "description": "Local visual work cockpit and meta-harness for parallel CLI coding agents",
+  "bin": {
+    "fleacircus": "./bin/fleacircus.mjs"
+  },
+  "scripts": {
+    "postinstall": "node scripts/ensure-sandbox-perms.cjs",
+    "build:assets": "python3 scripts/build-assets.py",
+    "build:icon": "python3 scripts/build-icon.py",
+    "build:node": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json",
+    "build:renderer": "vite build",
+    "build": "npm run build:node && npm run build:renderer",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "lint": "biome check src test resources bin scripts",
+    "format": "biome check --write src test resources bin scripts",
+    "test": "npm run build:node && node --test dist/test/*.test.js",
+    "ptyd": "node dist/src/ptyd/index.js",
+    "ptyd:daemon": "node dist/src/ptyd/index.js --daemon",
+    "hub": "node dist/src/hub/index.js",
+    "start": "electron .",
+    "cockpit": "scripts/launch-fleacircus.sh",
+    "cockpit:restart": "scripts/restart-fleacircus.sh",
+    "cockpit:restart:all": "scripts/restart-fleacircus.sh --all",
+    "setup": "scripts/setup.sh",
+    "setup:agy": "node scripts/install-agy-hook.mjs",
+    "setup:kitty": "node scripts/install-kitty-map.mjs",
+    "setup:desktop": "scripts/install-desktop.sh",
+    "smoke:live": "node scripts/live-smoke.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "@fontsource/press-start-2p": "^5.3.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-unicode11": "^0.9.0",
+    "@xterm/addon-webgl": "^0.19.0",
+    "@xterm/xterm": "^6.0.0",
+    "node-pty": "^1.0.0",
+    "pixi.js": "^8.23.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.6.1",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.1"
+  }
+}

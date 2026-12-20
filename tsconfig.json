@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "outDir": "dist",
+    "rootDir": ".",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": false,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "sourceMap": true
+  },
+  "include": [
+    "src/shared/**/*.ts",
+    "src/ptyd/**/*.ts",
+    "src/hub/**/*.ts",
+    "src/cli/**/*.ts",
+    "src/electron/**/*.ts",
+    "src/renderer/src/state/**/*.ts",
+    "src/renderer/src/scene/pathfinding.ts",
+    "src/renderer/src/scene/floorSim.ts",
+    "src/renderer/src/scene/envelopeMotion.ts",
+    "test/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist", "src/electron/preload.cts"]
+}

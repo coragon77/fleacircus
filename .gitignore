@@ -1,0 +1,12 @@
+node_modules/
+dist/
+assets/generated/
+.env
+.env.*
+.impeccable/
+*.db
+*.db-wal
+*.db-shm
+.playwright-mcp/
+__pycache__/
+*.pyc
