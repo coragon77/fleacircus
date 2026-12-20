@@ -19,6 +19,7 @@ import {
   type MailRecord,
   type SwarmWorkerRecord,
 } from '../shared/types.js';
+import { createClaudeSubagentAdapter } from './claudeSubagentAdapter.js';
 import { loadFleacircusConfig, mergeDefaultArgs } from './config.js';
 import { HubDb } from './db.js';
 import {
@@ -68,12 +69,16 @@ export interface HubOptions {
   titleFlushDebounceMs?: number;
   /** Optional override for antigravity app data dir (read-only SwarmWatcher + agy SubagentTracker). */
   agyAppDataDir?: string;
+  /** Optional override for Claude home dir (read-only `~/.claude/teams` lookup in ClaudeSubagentAdapter). */
+  claudeHomeDir?: string;
   /** Optional poll interval in ms for SwarmWatcher + SubagentTracker (default 1_500; 0 disables background timer). */
   swarmPollIntervalMs?: number;
   /** Optional appear debounce in ms for short-lived subagents (default 1_500). */
   subagentShowDelayMs?: number;
   /** Optional orphan TTL in ms for subagents missing a Stop hook (default 5 * 60_000). */
   subagentOrphanTtlMs?: number;
+  /** Optional grace window in ms before parent Stop reaps non-teammate subagents missing `finished: true` (default 10_000). */
+  subagentParentStopGraceMs?: number;
   /** Optional spawn override for tests (e.g. launching `/bin/sh` instead of a vendor CLI). */
   commandOverride?: (o: {
     agentId: string;
@@ -133,10 +138,14 @@ export class HubServer {
     this.db = new HubDb(opts.dbPath);
 
     this.subagentTracker = new SubagentTracker({
-      adapters: [createAgySubagentAdapter({ appDataDir: opts.agyAppDataDir })],
+      adapters: [
+        createAgySubagentAdapter({ appDataDir: opts.agyAppDataDir }),
+        createClaudeSubagentAdapter({ claudeHomeDir: opts.claudeHomeDir }),
+      ],
       pollIntervalMs: opts.swarmPollIntervalMs,
       showDelayMs: opts.subagentShowDelayMs,
       orphanTtlMs: opts.subagentOrphanTtlMs,
+      parentStopGraceMs: opts.subagentParentStopGraceMs,
       getSwarmConversationIds: () => this.swarmWatcher.listConversationIds(),
       getUsedDroneIndices: (parentAgentId) => this.swarmWatcher.getUsedDroneIndices(parentAgentId),
       isParentActive: (parentAgentId) => {
@@ -233,6 +242,9 @@ export class HubServer {
       },
       onSubagentEvent: (agent, payload) => {
         this.subagentTracker.handleHookEvent(agent, payload);
+      },
+      onParentStop: (agentId, activeSubagentIds) => {
+        this.subagentTracker.reconcileParentStop(agentId, activeSubagentIds);
       },
     });
 

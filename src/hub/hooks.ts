@@ -25,6 +25,8 @@ export interface HookServerCallbacks {
   onHookProcessed?(agentId: string): void;
   /** Strictly isolated callback for `subagent_*` events; never mutates parent agent state, sessionId, model, orientation, or mail. */
   onSubagentEvent?(agent: AgentRecord, payload: HookPayload): void;
+  /** Called on parent `turn_end` when `activeSubagentIds` is reported (e.g. Claude `Stop.background_tasks`). */
+  onParentStop?(agentId: string, activeSubagentIds: readonly string[]): void;
 }
 
 const MAX_ACTIVITY_LEN = 22;
@@ -74,6 +76,7 @@ const TOOL_LABELS: Record<string, string> = {
   webfetch: 'Fetch',
   web_fetch: 'Fetch',
   agent: 'Agent',
+  subagenthandback: 'Handing back',
   todowrite: 'Todo',
   todo: 'Todo',
 };
@@ -586,6 +589,9 @@ export class HookServer {
 
       case 'turn_end': {
         this.pointerSentIds.delete(agent.id);
+        if (Array.isArray(payload.activeSubagentIds)) {
+          this.cb.onParentStop?.(agent.id, payload.activeSubagentIds);
+        }
         let finalUnread = unreadCount;
         // D7/D7b: If unread mail will cause the Stop hook to continue the turn, stay working!
         if (unreadCount > 0 && !payload.stopHookActive) {

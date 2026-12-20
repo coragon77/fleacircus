@@ -54,9 +54,21 @@ describe('4-engine launchers and hook scripts', () => {
       const settingsPath = cl.args[1];
       assert.ok(settingsPath);
       const clJson = JSON.parse(readFileSync(settingsPath, 'utf8')) as {
-        hooks: Record<string, unknown>;
+        hooks: Record<string, Array<{ matcher?: string; hooks: Array<{ command: string }> }>>;
       };
       assert.ok(clJson.hooks.SessionStart && clJson.hooks.Stop && clJson.hooks.Notification);
+      // Issue #4: subagent + teammate lifecycle hooks (matcher-less) and PostToolUseFailure (`matcher: '*'`)
+      assert.equal(clJson.hooks.SubagentStart?.[0]?.matcher, undefined);
+      assert.match(clJson.hooks.SubagentStart?.[0]?.hooks[0]?.command ?? '', /SubagentStart$/);
+      assert.equal(clJson.hooks.SubagentStop?.[0]?.matcher, undefined);
+      assert.match(clJson.hooks.SubagentStop?.[0]?.hooks[0]?.command ?? '', /SubagentStop$/);
+      assert.equal(clJson.hooks.TeammateIdle?.[0]?.matcher, undefined);
+      assert.match(clJson.hooks.TeammateIdle?.[0]?.hooks[0]?.command ?? '', /TeammateIdle$/);
+      assert.equal(clJson.hooks.PostToolUseFailure?.[0]?.matcher, '*');
+      assert.match(
+        clJson.hooks.PostToolUseFailure?.[0]?.hooks[0]?.command ?? '',
+        /PostToolUseFailure$/,
+      );
 
       const pi = buildEngineLaunch({
         agentId: 'kevin',

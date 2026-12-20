@@ -9,7 +9,7 @@ import type {
   SwarmWorkerRecord,
   SwarmWorkerState,
 } from '../shared/types.js';
-import { formatToolActivity } from './hooks.js';
+import { formatToolActivity, truncateActivity } from './hooks.js';
 import {
   ACTIVITY_TAIL_BYTES,
   DETAIL_TRANSCRIPT_TAIL_BYTES,
@@ -33,11 +33,12 @@ import {
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
 const DEFAULT_SHOW_DELAY_MS = 1_500;
 const DEFAULT_ORPHAN_TTL_MS = 5 * 60_000;
+const DEFAULT_PARENT_STOP_GRACE_MS = 10_000;
 const DEFAULT_MAX_ENTRIES = 64;
 const PARENT_CORRELATION_TAIL_BYTES = 2 * 1024 * 1024;
 const MEMBERS_MAX_BYTES = 512 * 1024;
 const MAX_SUBAGENT_NAME_LEN = 40;
-const TRACKED_ID_RE = /^[A-Za-z0-9._:-]+$/;
+const TRACKED_ID_RE = /^[A-Za-z0-9._:@-]+$/;
 const CREATED_SUBAGENT_JSON_RE = /Created the following subagent:\s*(\{[\s\S]*?\})/;
 const CREATED_CONVERSATION_ID_RE = /"conversationId"\s*:\s*"([^"]+)"/;
 
@@ -46,12 +47,15 @@ export interface SubagentMetadata {
   role?: string | null;
   model?: string | null;
   workspaceMode?: string | null;
+  teamName?: string | null;
+  finished?: boolean;
 }
 
 export interface SubagentActivityResult {
   activity: string | null;
   model?: string | null;
   state?: SwarmWorkerState;
+  finished?: boolean;
   mtimeMs: number;
 }
 
@@ -71,6 +75,7 @@ export interface TrackedSubagentEntry {
   role: string;
   model: string | null;
   workspaceMode: string | null;
+  teamName: string | null;
   state: SwarmWorkerState;
   activity: string | null;
   hookActivity: string | null;
@@ -107,6 +112,7 @@ export interface SubagentTrackerOptions {
   pollIntervalMs?: number;
   showDelayMs?: number;
   orphanTtlMs?: number;
+  parentStopGraceMs?: number;
   maxEntries?: number;
   now?: () => number;
 }
@@ -445,7 +451,7 @@ function buildWorkerRecord(entry: TrackedSubagentEntry): SwarmWorkerRecord {
     model: entry.model,
     conversationId: entry.subagentId,
     workspaceMode: entry.workspaceMode,
-    phase: 'RUNNING',
+    phase: entry.state === 'waiting' ? 'IDLE' : 'RUNNING',
     wakeMode: entry.state === 'waiting' ? 'waiting' : 'working',
     state: entry.state,
     activity: entry.activity,
@@ -467,6 +473,7 @@ function buildSignature(workers: SwarmWorkerRecord[]): string {
       model: w.model,
       conversationId: w.conversationId,
       workspaceMode: w.workspaceMode,
+      phase: w.phase,
       state: w.state,
       activity: w.activity,
       droneIndex: w.droneIndex,
@@ -487,6 +494,7 @@ export class SubagentTracker {
   private readonly pollIntervalMs: number;
   private readonly showDelayMs: number;
   private readonly orphanTtlMs: number;
+  private readonly parentStopGraceMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -500,6 +508,8 @@ export class SubagentTracker {
       opts.pollIntervalMs !== undefined ? opts.pollIntervalMs : DEFAULT_POLL_INTERVAL_MS;
     this.showDelayMs = opts.showDelayMs !== undefined ? opts.showDelayMs : DEFAULT_SHOW_DELAY_MS;
     this.orphanTtlMs = opts.orphanTtlMs !== undefined ? opts.orphanTtlMs : DEFAULT_ORPHAN_TTL_MS;
+    this.parentStopGraceMs =
+      opts.parentStopGraceMs !== undefined ? opts.parentStopGraceMs : DEFAULT_PARENT_STOP_GRACE_MS;
     this.maxEntries = opts.maxEntries !== undefined ? opts.maxEntries : DEFAULT_MAX_ENTRIES;
     this.now = opts.now ?? Date.now;
   }
@@ -577,6 +587,12 @@ export class SubagentTracker {
     const hookModel = normalizeModel(payload.model);
     const hookRole = asNonEmptyString(payload.subagentRole);
     const hookName = asNonEmptyString(payload.subagentName);
+    const hookWorkspaceMode = asNonEmptyString(payload.subagentWorkspaceMode);
+    const hookTeam = asNonEmptyString(payload.subagentTeam);
+    const hookState: SwarmWorkerState | null =
+      payload.subagentState === 'working' || payload.subagentState === 'waiting'
+        ? payload.subagentState
+        : null;
 
     let entry = this.entries.get(id);
     if (!entry) {
@@ -590,8 +606,9 @@ export class SubagentTracker {
         name: hookName ? truncateText(hookName, MAX_SUBAGENT_NAME_LEN) : shortId(subagentId),
         role: hookRole ?? 'subagent',
         model: hookModel,
-        workspaceMode: null,
-        state: 'working',
+        workspaceMode: hookWorkspaceMode,
+        teamName: hookTeam,
+        state: hookState ?? 'working',
         activity: null,
         hookActivity: null,
         hookActivityAt: 0,
@@ -622,7 +639,17 @@ export class SubagentTracker {
         entry.name = truncateText(hookName, MAX_SUBAGENT_NAME_LEN);
         entry.metadataResolved = true;
       }
-      if (hookRole) entry.role = hookRole;
+      if (hookRole && (hookRole !== 'teammate' || entry.role === 'subagent')) {
+        entry.role = hookRole;
+      }
+      if (hookWorkspaceMode) entry.workspaceMode = hookWorkspaceMode;
+      if (hookTeam) entry.teamName = hookTeam;
+      if (hookState) {
+        entry.state = hookState;
+        if (hookState === 'working' && entry.hookActivity === 'Idle') {
+          entry.hookActivity = null;
+        }
+      }
 
       if (adapter?.isExternalWorker?.(entry)) {
         this.deleteEntry(id, true);
@@ -630,12 +657,22 @@ export class SubagentTracker {
       }
     }
 
-    if (payload.event === 'subagent_activity' && asNonEmptyString(payload.tool)) {
-      const fastLabel = formatToolActivity(payload.tool, payload.detail);
-      entry.hookActivity = fastLabel;
-      entry.hookActivityAt = nowMs;
-      entry.activity = fastLabel;
-      entry.updatedAt = nowMs;
+    if (payload.event === 'subagent_activity') {
+      const toolName = asNonEmptyString(payload.tool);
+      const detailText = asNonEmptyString(payload.detail);
+      if (toolName) {
+        const fastLabel = formatToolActivity(toolName, detailText ?? undefined);
+        entry.hookActivity = fastLabel;
+        entry.hookActivityAt = nowMs;
+        entry.activity = fastLabel;
+        entry.updatedAt = nowMs;
+      } else if (detailText) {
+        const fastLabel = truncateActivity(detailText);
+        entry.hookActivity = fastLabel;
+        entry.hookActivityAt = nowMs;
+        entry.activity = fastLabel;
+        entry.updatedAt = nowMs;
+      }
     }
 
     if (entry.visible) {
@@ -689,6 +726,47 @@ export class SubagentTracker {
     return removedAny;
   }
 
+  /**
+   * Reconcile tracked subagents when a parent reports its active background subagent IDs
+   * on `Stop`. Reaps orphaned non-teammate subagents confirmed `finished: true` via metadata
+   * or stale past the grace window, while preserving active background subagents and parked teammates.
+   */
+  reconcileParentStop(parentAgentId: string, activeSubagentIds: readonly string[]): boolean {
+    const activeSet = new Set(activeSubagentIds);
+    const nowMs = this.now();
+    let removedVisible = false;
+
+    for (const [id, entry] of [...this.entries.entries()]) {
+      if (entry.parentAgentId !== parentAgentId) continue;
+      if (activeSet.has(entry.subagentId)) continue;
+      if (entry.state === 'waiting' && entry.teamName) continue;
+
+      const adapter = this.adapters.get(entry.engine);
+      const meta = adapter?.resolveMetadata?.(entry);
+      const act = adapter?.readActivity(entry);
+      if (act && act.mtimeMs > entry.lastActivityMtimeMs) {
+        entry.lastActivityMtimeMs = act.mtimeMs;
+      }
+
+      if (meta?.finished === true || act?.finished === true) {
+        if (this.deleteEntry(id, false)) removedVisible = true;
+        continue;
+      }
+
+      if (!entry.teamName) {
+        const lastSeen = Math.max(entry.lastHookAt, entry.lastActivityMtimeMs);
+        if (nowMs - lastSeen >= this.parentStopGraceMs) {
+          if (this.deleteEntry(id, false)) removedVisible = true;
+        }
+      }
+    }
+
+    if (removedVisible) {
+      this.emitIfChanged();
+    }
+    return removedVisible;
+  }
+
   refreshNow(): SwarmWorkerRecord[] {
     const nowMs = this.now();
     const swarmIds = this.opts.getSwarmConversationIds?.();
@@ -706,8 +784,9 @@ export class SubagentTracker {
 
       this.applyAdapterRefresh(entry, adapter);
 
+      const isParkedTeammate = entry.state === 'waiting' && Boolean(entry.teamName);
       const lastSeen = Math.max(entry.lastHookAt, entry.lastActivityMtimeMs);
-      if (nowMs - lastSeen > this.orphanTtlMs) {
+      if (!isParkedTeammate && nowMs - lastSeen > this.orphanTtlMs) {
         this.deleteEntry(id, false);
       }
     }
@@ -736,7 +815,7 @@ export class SubagentTracker {
       : { steps: [], truncated: false };
     return {
       worker: buildWorkerRecord(entry),
-      swarmTitle: '',
+      swarmTitle: entry.teamName ? `Team ${entry.teamName}` : '',
       steps: transcript.steps,
       board: [],
       truncatedTranscript: transcript.truncated,
@@ -786,6 +865,7 @@ export class SubagentTracker {
         if (meta.role) entry.role = meta.role;
         if (!entry.model && meta.model) entry.model = meta.model;
         if (meta.workspaceMode) entry.workspaceMode = meta.workspaceMode;
+        if (meta.teamName && !entry.teamName) entry.teamName = meta.teamName;
         if (meta.name || meta.role) entry.metadataResolved = true;
       }
     }
@@ -799,7 +879,7 @@ export class SubagentTracker {
     if (act.state) {
       entry.state = act.state;
     }
-    if (entry.hookActivity && entry.hookActivityAt > act.mtimeMs) {
+    if (entry.hookActivity && entry.hookActivityAt >= act.mtimeMs) {
       entry.activity = entry.hookActivity;
     } else if (act.activity) {
       entry.activity = act.activity;

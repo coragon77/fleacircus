@@ -105,6 +105,8 @@ describe('HookServer live activity speech bubbles', () => {
     assert.equal(formatToolActivity('Bash'), 'Bash');
     assert.equal(formatToolActivity('run_command', 'npm'), 'Bash npm');
     assert.equal(formatToolActivity('grep_search'), 'Grep');
+    assert.equal(formatToolActivity('SubagentHandback'), 'Handing back');
+    assert.equal(formatToolActivity('SubagentHandback', 'Handing back'), 'Handing back');
     assert.equal(formatToolActivity(undefined), 'working…');
 
     const longLabel = formatToolActivity('Read', 'superLongComponentFilename.tsx');
@@ -185,6 +187,58 @@ describe('HookServer live activity speech bubbles', () => {
       assert.equal(changed[0]?.activity, null);
       assert.equal(hooks.getActivity('angela'), null);
     });
+  });
+
+  it('invokes onParentStop on turn_end only when activeSubagentIds is provided', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-parent-stop-'));
+    const db = new HubDb(join(dir, 'fleacircus.db'));
+    const hooksSock = join(dir, 'hooks.sock');
+    const calls: Array<{ agentId: string; activeIds: readonly string[] }> = [];
+    const hooks = new HookServer(hooksSock, db, {
+      onAgentChanged: () => {},
+      onParentStop: (agentId, activeIds) => calls.push({ agentId, activeIds }),
+    });
+    try {
+      const molly = db.reserveAgentSpawn({ name: 'Molly', engine: 'claude', cwd: dir });
+      db.markSpawnRunning(molly.id, 3001);
+
+      // Omitted activeSubagentIds -> callback not invoked
+      hooks.processHook({
+        agentId: molly.id,
+        engine: 'claude',
+        event: 'turn_end',
+        lastText: 'Done.',
+        stopReason: 'normal',
+      });
+      assert.equal(calls.length, 0);
+
+      // Explicit activeSubagentIds (both non-empty and empty) -> callback invoked
+      hooks.processHook({
+        agentId: molly.id,
+        engine: 'claude',
+        event: 'turn_end',
+        lastText: 'Background running.',
+        stopReason: 'normal',
+        backgroundActive: true,
+        activeSubagentIds: ['sub-1', 'sub-2'],
+      });
+      hooks.processHook({
+        agentId: molly.id,
+        engine: 'claude',
+        event: 'turn_end',
+        lastText: 'All done.',
+        stopReason: 'normal',
+        activeSubagentIds: [],
+      });
+      assert.deepEqual(calls, [
+        { agentId: molly.id, activeIds: ['sub-1', 'sub-2'] },
+        { agentId: molly.id, activeIds: [] },
+      ]);
+    } finally {
+      await hooks.stop();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('clears activity and sets waiting (atPrompt=false) on permission_prompt and blocking tools, and honors Claude idle_prompt', async () => {

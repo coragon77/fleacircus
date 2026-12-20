@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { dirname, join } from 'node:path';
 import {
   DRAIN_HOOK_TIMEOUT_MS,
   extractToolDetail,
@@ -15,9 +16,142 @@ if (!process.env.FLEACIRCUS_SOCK || !process.env.FLEACIRCUS_AGENT_ID) {
 
 const input = await readStdinJson();
 
+function asNonEmptyString(val) {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function isSafePathSegment(val) {
+  if (typeof val !== 'string' || !val) return false;
+  if (val === '.' || val === '..') return false;
+  if (val.includes('/') || val.includes('\\') || val.includes('..') || val.includes('\0')) {
+    return false;
+  }
+  return true;
+}
+
 function fallbackPointer(n) {
   return `You have ${n} unread fleacircus mail${n === 1 ? '' : 's'}. Run \`fleacircus inbox\` to read ${n === 1 ? 'it' : 'them'}.`;
 }
+
+// Strict subagent discriminator: Claude sets `agent_id` ONLY inside subagents / in-process teammates.
+// NEVER check `agent_type` — main-thread `--agent` sessions set `agent_type` without `agent_id`.
+const subagentId = asNonEmptyString(input.agent_id);
+const sessionId = asNonEmptyString(input.session_id);
+const model = asNonEmptyString(input.model);
+const agentType = asNonEmptyString(input.agent_type);
+const parentTranscriptPath = asNonEmptyString(input.transcript_path);
+
+function deriveSubagentTranscriptPath(targetAgentId, explicitPath) {
+  const explicit = asNonEmptyString(explicitPath);
+  if (explicit && explicit !== parentTranscriptPath) {
+    return explicit;
+  }
+  if (!parentTranscriptPath || !sessionId || !targetAgentId) return undefined;
+  if (!isSafePathSegment(sessionId) || !isSafePathSegment(targetAgentId)) return undefined;
+  return join(
+    dirname(parentTranscriptPath),
+    sessionId,
+    'subagents',
+    `agent-${targetAgentId}.jsonl`,
+  );
+}
+
+// --- Isolated subagent & teammate lifecycle hooks (never mutate parent state or print stdout) ---
+
+if (rawEvent === 'SubagentStart') {
+  if (!subagentId) process.exit(0);
+  await sendHookEvent({
+    engine: 'claude',
+    event: 'subagent_start',
+    subagentId,
+    parentSessionId: sessionId,
+    transcriptPath: deriveSubagentTranscriptPath(subagentId, input.agent_transcript_path),
+    subagentRole: agentType,
+    subagentState: 'working',
+    model,
+  });
+  process.exit(0);
+}
+
+if (rawEvent === 'SubagentStop') {
+  if (!subagentId) process.exit(0);
+  await sendHookEvent({
+    engine: 'claude',
+    event: 'subagent_stop',
+    subagentId,
+    parentSessionId: sessionId,
+    transcriptPath: deriveSubagentTranscriptPath(subagentId, input.agent_transcript_path),
+    subagentRole: agentType,
+    stopReason: 'normal',
+  });
+  process.exit(0);
+}
+
+if (rawEvent === 'TeammateIdle') {
+  const teammateName = asNonEmptyString(input.teammate_name);
+  const teamName = asNonEmptyString(input.team_name);
+  const effectiveId =
+    subagentId || (teammateName && teamName ? `${teammateName}@${teamName}` : undefined);
+  if (!effectiveId) process.exit(0);
+  await sendHookEvent({
+    engine: 'claude',
+    event: 'subagent_activity',
+    subagentId: effectiveId,
+    parentSessionId: sessionId,
+    transcriptPath: deriveSubagentTranscriptPath(effectiveId, input.agent_transcript_path),
+    subagentState: 'waiting',
+    subagentName: teammateName,
+    subagentTeam: teamName,
+    subagentRole: agentType || 'teammate',
+    detail: 'Idle',
+  });
+  process.exit(0);
+}
+
+if (rawEvent === 'StopFailure' && subagentId) {
+  await sendHookEvent({
+    engine: 'claude',
+    event: 'subagent_stop',
+    subagentId,
+    parentSessionId: sessionId,
+    transcriptPath: deriveSubagentTranscriptPath(subagentId, input.agent_transcript_path),
+    subagentRole: agentType,
+    stopReason: 'error',
+    detail: asNonEmptyString(input.error) || asNonEmptyString(input.error_details),
+  });
+  process.exit(0);
+}
+
+if (
+  subagentId &&
+  (rawEvent === 'PreToolUse' || rawEvent === 'PostToolUse' || rawEvent === 'PostToolUseFailure')
+) {
+  const toolName = asNonEmptyString(input.tool_name);
+  const toolDetail =
+    toolName === 'SubagentHandback' ? 'Handing back' : extractToolDetail(input.tool_input);
+  await sendHookEvent({
+    engine: 'claude',
+    event: 'subagent_activity',
+    subagentId,
+    parentSessionId: sessionId,
+    transcriptPath: deriveSubagentTranscriptPath(subagentId, input.agent_transcript_path),
+    subagentRole: agentType,
+    subagentState: 'working',
+    model,
+    tool: toolName,
+    detail: toolDetail,
+  });
+  process.exit(0);
+}
+
+// Ignore any other hook event firing inside a subagent context so parent state stays isolated.
+if (subagentId) {
+  process.exit(0);
+}
+
+// --- Parent main-thread hook handling ---
 
 let normalized = null;
 let detail;
@@ -26,22 +160,66 @@ let stopHookActive = false;
 let lastText;
 let stopReason;
 let backgroundActive;
+let activeSubagentIds;
 let promptPreview;
+let spawnedSubagentPayload = null;
 
 switch (rawEvent) {
   case 'SessionStart':
     normalized = 'session_start';
     source = typeof input.source === 'string' ? input.source : undefined;
     break;
-  case 'UserPromptSubmit':
+  case 'UserPromptSubmit': {
     normalized = 'prompt_submit';
-    promptPreview = trimPromptPreview(input.prompt);
+    const rawPrompt = typeof input.prompt === 'string' ? input.prompt.trimStart() : '';
+    const isSyntheticWakeup =
+      rawPrompt.startsWith('<agent-message ') || rawPrompt.startsWith('<task-notification>');
+    promptPreview = isSyntheticWakeup ? undefined : trimPromptPreview(input.prompt);
     break;
+  }
   case 'PreToolUse':
     normalized = 'tool_start';
     detail = extractToolDetail(input.tool_input);
     break;
-  case 'PostToolUse':
+  case 'PostToolUse': {
+    normalized = 'tool_end';
+    const toolResp =
+      input.tool_response && typeof input.tool_response === 'object' ? input.tool_response : null;
+    const toolIn =
+      input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : null;
+    const status = toolResp && typeof toolResp.status === 'string' ? toolResp.status : '';
+    if (
+      input.tool_name === 'Agent' &&
+      (status === 'teammate_spawned' || status === 'async_launched')
+    ) {
+      const spawnedId =
+        asNonEmptyString(toolResp.teammate_id) || asNonEmptyString(toolResp.agentId);
+      if (spawnedId) {
+        spawnedSubagentPayload = {
+          engine: 'claude',
+          event: status === 'teammate_spawned' ? 'subagent_start' : 'subagent_activity',
+          subagentId: spawnedId,
+          parentSessionId: sessionId,
+          transcriptPath: deriveSubagentTranscriptPath(spawnedId, toolResp.agent_transcript_path),
+          subagentName:
+            asNonEmptyString(toolResp.name) ||
+            asNonEmptyString(toolResp.description) ||
+            asNonEmptyString(toolIn?.name) ||
+            asNonEmptyString(toolIn?.description),
+          subagentTeam: asNonEmptyString(toolResp.team_name) || asNonEmptyString(toolIn?.team_name),
+          subagentRole:
+            asNonEmptyString(toolResp.agentType) ||
+            asNonEmptyString(toolIn?.subagent_type) ||
+            (status === 'teammate_spawned' ? 'teammate' : undefined),
+          model: asNonEmptyString(toolResp.resolvedModel) || asNonEmptyString(toolIn?.model),
+          subagentWorkspaceMode: asNonEmptyString(toolIn?.isolation),
+          subagentState: 'working',
+        };
+      }
+    }
+    break;
+  }
+  case 'PostToolUseFailure':
     normalized = 'tool_end';
     break;
   case 'Notification': {
@@ -60,6 +238,19 @@ switch (rawEvent) {
     lastText = trimLastText(input.last_assistant_message);
     stopReason = 'normal';
     backgroundActive = Array.isArray(input.background_tasks) && input.background_tasks.length > 0;
+    if (Array.isArray(input.background_tasks)) {
+      activeSubagentIds = input.background_tasks
+        .filter(
+          (t) =>
+            t &&
+            typeof t === 'object' &&
+            t.type === 'subagent' &&
+            t.status === 'running' &&
+            typeof t.id === 'string' &&
+            t.id.trim().length > 0,
+        )
+        .map((t) => t.id.trim());
+    }
     break;
   case 'StopFailure':
     normalized = 'turn_end';
@@ -73,26 +264,30 @@ if (!normalized) process.exit(0);
 const timeoutMs =
   rawEvent === 'Stop' || rawEvent === 'UserPromptSubmit' ? DRAIN_HOOK_TIMEOUT_MS : undefined;
 
-const reply = await sendHookEvent(
-  {
-    engine: 'claude',
-    event: normalized,
-    tool: typeof input.tool_name === 'string' ? input.tool_name : undefined,
-    detail,
-    source,
-    model: typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined,
-    sessionId:
-      typeof input.session_id === 'string' && input.session_id.trim()
-        ? input.session_id.trim()
-        : undefined,
-    stopHookActive,
-    lastText,
-    stopReason,
-    backgroundActive,
-    promptPreview,
-  },
-  timeoutMs,
-);
+const parentPayload = {
+  engine: 'claude',
+  event: normalized,
+  tool: typeof input.tool_name === 'string' ? input.tool_name : undefined,
+  detail,
+  source,
+  model,
+  sessionId,
+  stopHookActive,
+  lastText,
+  stopReason,
+  backgroundActive,
+  activeSubagentIds,
+  promptPreview,
+};
+
+const reply = spawnedSubagentPayload
+  ? (
+      await Promise.all([
+        sendHookEvent(parentPayload, timeoutMs),
+        sendHookEvent(spawnedSubagentPayload),
+      ])
+    )[0]
+  : await sendHookEvent(parentPayload, timeoutMs);
 
 // D7/D7b: Turn-end unread mail delivery via official Claude Stop hook (guarded by stop_hook_active).
 if (rawEvent === 'Stop' && !stopHookActive && (reply.inlineMail || reply.unreadCount > 0)) {

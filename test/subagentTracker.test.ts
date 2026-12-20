@@ -484,6 +484,128 @@ describe('SubagentTracker', () => {
     }
   });
 
+  it('accepts @ in teammate IDs, toggles working/waiting phase, keeps parked teammates alive, and reconciles orphans on parent Stop', () => {
+    let nowMs = 10_000;
+    let finishedSub = false;
+    const claudeAdapter: SubagentEngineAdapter = {
+      engine: 'claude',
+      resolveMetadata: (entry) =>
+        entry.subagentId === 'sub-finished' ? { finished: finishedSub } : null,
+      readActivity: (entry) => ({
+        activity: null,
+        finished: entry.subagentId === 'sub-finished' ? finishedSub : undefined,
+        mtimeMs: 0,
+      }),
+      readTranscript: () => ({ steps: [], truncated: false }),
+    };
+
+    const tracker = new SubagentTracker({
+      adapters: [claudeAdapter],
+      pollIntervalMs: 0,
+      showDelayMs: 0,
+      orphanTtlMs: 1_000,
+      parentStopGraceMs: 5_000,
+      now: () => nowMs,
+      onChange: () => {},
+    });
+    const parent = makeAgent({ id: 'molly', name: 'Molly', engine: 'claude' });
+
+    // 1. Teammate with `@` ID + worktree + teamName
+    tracker.handleHookEvent(parent, {
+      agentId: 'molly',
+      engine: 'claude',
+      event: 'subagent_start',
+      subagentId: 'alice@myteam',
+      subagentName: 'Alice',
+      subagentTeam: 'myteam',
+      subagentRole: 'reviewer',
+      subagentWorkspaceMode: 'worktree',
+      subagentState: 'working',
+    });
+    let alice = tracker.listWorkers().find((w) => w.conversationId === 'alice@myteam');
+    assert.ok(alice);
+    assert.equal(alice.phase, 'RUNNING');
+    assert.equal(alice.state, 'working');
+    assert.equal(alice.workspaceMode, 'worktree');
+    assert.equal(tracker.getWorkerDetail(alice.id)?.swarmTitle, 'Team myteam');
+
+    // TeammateIdle parks Alice (`waiting` / `IDLE`) and preserves her across orphanTtlMs!
+    tracker.handleHookEvent(parent, {
+      agentId: 'molly',
+      engine: 'claude',
+      event: 'subagent_activity',
+      subagentId: 'alice@myteam',
+      subagentState: 'waiting',
+      subagentTeam: 'myteam',
+      detail: 'Idle',
+    });
+    alice = tracker.listWorkers().find((w) => w.conversationId === 'alice@myteam');
+    assert.equal(alice?.state, 'waiting');
+    assert.equal(alice?.phase, 'IDLE');
+    assert.equal(alice?.activity, 'Idle');
+
+    nowMs = 20_000;
+    tracker.refreshNow();
+    assert.equal(
+      tracker.listWorkers().some((w) => w.conversationId === 'alice@myteam'),
+      true,
+    );
+
+    // 2. Active, finished, and stale-orphan non-teammate subagents
+    tracker.handleHookEvent(parent, {
+      agentId: 'molly',
+      engine: 'claude',
+      event: 'subagent_start',
+      subagentId: 'sub-active',
+    });
+    tracker.handleHookEvent(parent, {
+      agentId: 'molly',
+      engine: 'claude',
+      event: 'subagent_start',
+      subagentId: 'sub-finished',
+    });
+    tracker.handleHookEvent(parent, {
+      agentId: 'molly',
+      engine: 'claude',
+      event: 'subagent_start',
+      subagentId: 'sub-stale',
+    });
+
+    // Fresh parent Stop within grace window: only confirmed `finished: true` is reaped
+    finishedSub = true;
+    nowMs = 21_000;
+    tracker.reconcileParentStop('molly', ['sub-active']);
+    assert.deepEqual(
+      tracker.listWorkers().map((w) => w.conversationId),
+      ['alice@myteam', 'sub-active', 'sub-stale'],
+    );
+
+    // After grace window passes, stale non-teammate subagent is reaped while active & parked teammate stay
+    nowMs = 26_000;
+    tracker.reconcileParentStop('molly', ['sub-active']);
+    assert.deepEqual(
+      tracker.listWorkers().map((w) => w.conversationId),
+      ['alice@myteam', 'sub-active'],
+    );
+
+    // Next PreToolUse flips parked Alice back to working / RUNNING
+    tracker.handleHookEvent(parent, {
+      agentId: 'molly',
+      engine: 'claude',
+      event: 'subagent_activity',
+      subagentId: 'alice@myteam',
+      subagentState: 'working',
+      tool: 'Read',
+      detail: 'server.ts',
+    });
+    alice = tracker.listWorkers().find((w) => w.conversationId === 'alice@myteam');
+    assert.equal(alice?.state, 'working');
+    assert.equal(alice?.phase, 'RUNNING');
+    assert.equal(alice?.activity, 'Read server.ts');
+
+    tracker.stop();
+  });
+
   it('immediately broadcasts eviction when maxEntries drops a visible entry for a new hidden pending entry', async () => {
     let nowMs = 1_000;
     const updates: SwarmWorkerRecord[][] = [];

@@ -102,9 +102,13 @@ export function buildClaudeSettingsJson(
       UserPromptSubmit: entry('UserPromptSubmit'),
       PreToolUse: toolEntry('PreToolUse'),
       PostToolUse: toolEntry('PostToolUse'),
+      PostToolUseFailure: toolEntry('PostToolUseFailure'),
       Notification: entry('Notification'),
       Stop: entry('Stop'),
       StopFailure: entry('StopFailure'),
+      SubagentStart: entry('SubagentStart'),
+      SubagentStop: entry('SubagentStop'),
+      TeammateIdle: entry('TeammateIdle'),
     },
   };
 }

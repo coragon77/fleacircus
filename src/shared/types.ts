@@ -167,6 +167,14 @@ export interface HookPayload {
   subagentRole?: string;
   /** Optional display name hint reported directly by an engine hook. */
   subagentName?: string;
+  /** Optional worker state hint for `subagent_*` events (e.g. `TeammateIdle` -> `'waiting'`, `PreToolUse` -> `'working'`). */
+  subagentState?: SwarmWorkerState;
+  /** Optional workspace isolation mode for `subagent_*` events (e.g. `'worktree'`). */
+  subagentWorkspaceMode?: string;
+  /** Optional team name for `subagent_*` events (e.g. Claude Agent Teams `team_name`). */
+  subagentTeam?: string;
+  /** Active running subagent IDs reported on parent `turn_end` (e.g. Claude `Stop.background_tasks`). */
+  activeSubagentIds?: string[];
 }
 
 export interface HookReply {
