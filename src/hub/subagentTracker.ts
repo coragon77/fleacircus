@@ -203,8 +203,7 @@ export function parseAgySubagentCorrelations(text: string): Map<string, Subagent
 
       const respEntry =
         planStepIndex !== null
-          ? (byStepIndex.get(planStepIndex + 1 + j) ??
-            (rawEntries[i + 1 + j] as RawTranscriptLine | undefined))
+          ? byStepIndex.get(planStepIndex + 1 + j)
           : (rawEntries[i + 1 + j] as RawTranscriptLine | undefined);
       if (!respEntry || respEntry.type !== 'GENERIC') continue;
 
@@ -610,7 +609,9 @@ export class SubagentTracker {
       }
 
       this.entries.set(id, entry);
-      this.enforceMaxEntries();
+      if (this.enforceMaxEntries()) {
+        this.emitIfChanged();
+      }
     } else {
       entry.lastHookAt = nowMs;
       entry.updatedAt = Math.max(entry.updatedAt, nowMs);
@@ -825,7 +826,8 @@ export class SubagentTracker {
     return entry.visible;
   }
 
-  private enforceMaxEntries(): void {
+  private enforceMaxEntries(): boolean {
+    let evictedVisible = false;
     while (this.entries.size > this.maxEntries) {
       let oldestId: string | null = null;
       let oldestStartedAt = Number.POSITIVE_INFINITY;
@@ -836,8 +838,11 @@ export class SubagentTracker {
         }
       }
       if (!oldestId) break;
-      this.deleteEntry(oldestId, false);
+      if (this.deleteEntry(oldestId, false)) {
+        evictedVisible = true;
+      }
     }
+    return evictedVisible;
   }
 
   private emitIfChanged(): void {

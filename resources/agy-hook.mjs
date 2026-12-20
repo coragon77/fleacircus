@@ -130,12 +130,13 @@ function detectAgySubagent(input) {
   return null;
 }
 
-function extractAgySessionId(input) {
+function extractAgySessionId(input, includeEnv = true) {
   return (
     (typeof input.conversationId === 'string' && input.conversationId.trim()) ||
     (typeof input.conversation_id === 'string' && input.conversation_id.trim()) ||
     (typeof input.session_id === 'string' && input.session_id.trim()) ||
-    (typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string' &&
+    (includeEnv &&
+      typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string' &&
       process.env.ANTIGRAVITY_CONVERSATION_ID.trim()) ||
     undefined
   );
@@ -284,8 +285,8 @@ if (subagentInfo) {
       subagentEvent = 'subagent_stop';
       break;
   }
-  const subagentId = extractAgySessionId(input);
-  if (subagentEvent && subagentId) {
+  const subagentId = extractAgySessionId(input, false);
+  if (subagentEvent && subagentId && subagentId !== subagentInfo.parentSessionId) {
     await sendHookEvent(
       {
         engine: 'agy',

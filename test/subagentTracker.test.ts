@@ -79,6 +79,7 @@ async function runAgyHook(
   stdinJson: Record<string, unknown>,
   hooksSock: string,
   agentId: string,
+  extraEnv: Record<string, string> = {},
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   const scriptPath = join(RESOURCES_DIR, 'agy-hook.mjs');
   const child = execFileAsync(process.execPath, [scriptPath, rawEvent], {
@@ -86,6 +87,7 @@ async function runAgyHook(
       ...process.env,
       FLEACIRCUS_SOCK: hooksSock,
       FLEACIRCUS_AGENT_ID: agentId,
+      ...extraEnv,
     },
     timeout: 4000,
   });
@@ -156,6 +158,35 @@ describe('parseAgySubagentCorrelations', () => {
     assert.equal(b.model, 'gemini-4-hydrogen-low');
     assert.ok((b.name ?? '').length <= 40);
     assert.ok((b.name ?? '').endsWith('…'));
+  });
+
+  it('does not mis-assign a sibling GENERIC response when an earlier step_index line is corrupt or missing', () => {
+    const siblingChild = '44444444-4444-4444-8444-444444444444';
+    const lines = [
+      JSON.stringify({
+        step_index: 20,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'invoke_subagent', args: { Role: '"Dropped Child"', TypeName: '"research"' } },
+          { name: 'invoke_subagent', args: { Role: '"Sibling Child"', TypeName: '"implementer"' } },
+        ],
+      }),
+      '{truncated-step-21',
+      JSON.stringify({
+        step_index: 22,
+        type: 'GENERIC',
+        content: `Created the following subagent:\n{"conversationId": "${siblingChild}"}`,
+      }),
+    ].join('\n');
+
+    const map = parseAgySubagentCorrelations(lines);
+    assert.equal(map.size, 1);
+    assert.deepEqual(map.get(siblingChild), {
+      name: 'Sibling Child',
+      role: 'implementer',
+      model: null,
+      workspaceMode: null,
+    });
   });
 });
 
@@ -453,6 +484,42 @@ describe('SubagentTracker', () => {
     }
   });
 
+  it('immediately broadcasts eviction when maxEntries drops a visible entry for a new hidden pending entry', async () => {
+    let nowMs = 1_000;
+    const updates: SwarmWorkerRecord[][] = [];
+    const tracker = new SubagentTracker({
+      pollIntervalMs: 0,
+      showDelayMs: 25,
+      maxEntries: 1,
+      now: () => nowMs,
+      onChange: (w) => updates.push(w),
+    });
+    const parent = makeAgent();
+
+    tracker.handleHookEvent(parent, {
+      agentId: parent.id,
+      engine: 'agy',
+      event: 'subagent_start',
+      subagentId: 'sub-first-1',
+    });
+
+    await sleep(50);
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0]?.[0]?.conversationId, 'sub-first-1');
+
+    nowMs = 2_000;
+    tracker.handleHookEvent(parent, {
+      agentId: parent.id,
+      engine: 'agy',
+      event: 'subagent_start',
+      subagentId: 'sub-second-2',
+    });
+
+    assert.equal(updates.length, 2);
+    assert.deepEqual(updates[1], []);
+    tracker.stop();
+  });
+
   it('keeps parent state, sessionId, model, orientation, and mail untouched on subagent hooks', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'fc-sub-iso-'));
     try {
@@ -500,6 +567,32 @@ describe('SubagentTracker', () => {
         assert.equal(res.code, 0);
         assert.equal(res.stdout.trim(), '{}');
       }
+
+      // Missing conversationId on subagent hook must NOT fall back to ANTIGRAVITY_CONVERSATION_ID
+      const noConvRes = await runAgyHook(
+        'SessionStart',
+        {
+          parentConversationId: roki.sessionId,
+        },
+        hooksSock,
+        roki.id,
+        { ANTIGRAVITY_CONVERSATION_ID: roki.sessionId ?? '' },
+      );
+      assert.equal(noConvRes.code, 0);
+      assert.equal(noConvRes.stdout.trim(), '{}');
+
+      // Subagent event whose conversationId equals parentSessionId must also be skipped
+      const sameIdRes = await runAgyHook(
+        'SessionStart',
+        {
+          conversationId: roki.sessionId,
+          parentConversationId: roki.sessionId,
+        },
+        hooksSock,
+        roki.id,
+      );
+      assert.equal(sameIdRes.code, 0);
+      assert.equal(sameIdRes.stdout.trim(), '{}');
 
       assert.deepEqual(seenEvents, [
         `subagent_start:${subConv}:${roki.sessionId}`,
