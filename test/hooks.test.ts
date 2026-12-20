@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1775,14 +1775,17 @@ describe('Bob review fixes — deliveryToken ack, Esc recovery, level-triggered 
       await runHookScript('claude-hook.mjs', 'Stop', {}, hooksSock, 'bob');
       await rpcCallOnce(hubSock, 'agent.kill', { id: 'bob' });
 
-      // Respawn same id 'bob' -> SessionStart sets idle, but NO turn completed since this respawn!
+      // Respawn same id 'bob' with an initial prompt -> SessionStart sets idle, but NO turn completed since this respawn!
       await rpcCallOnce(hubSock, 'agent.spawn', {
         id: 'bob',
         name: 'Bob',
         engine: 'claude',
         cwd: dir,
+        prompt: 'Initial task',
       });
       await runHookScript('claude-hook.mjs', 'SessionStart', {}, hooksSock, 'bob');
+      assert.equal(hub.db.hasCompletedTurn('bob'), false);
+      assert.equal(hub.db.isAwaitingInitialPrompt('bob'), true);
 
       // Mail arrives for respawned fresh Bob -> must NOT wake (old turn.completed must not leak!)
       await rpcCallOnce(hubSock, 'mail.send', {
@@ -3102,6 +3105,301 @@ describe('Bob review fixes — deliveryToken ack, Esc recovery, level-triggered 
       await mockPtyd.stop();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('wakes promptless and resumed agents at boot readiness while guarding initial-prompt spawns and surfacing structural block reasons', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-hub-promptless-wake-'));
+    const ptydSock = join(dir, 'ptyd.sock');
+    const hubSock = join(dir, 'hub.sock');
+    const hooksSock = join(dir, 'hooks.sock');
+    const dbPath = join(dir, 'fleacircus.db');
+    const launchDir = join(dir, 'launch');
+
+    const mockPtyd = await startMockPtyd(ptydSock);
+    const hub = new HubServer({
+      dbPath,
+      hubSock,
+      hooksSock,
+      ptydSock,
+      launchDir,
+      wakeSettleRetryMs: 60,
+      wakeDirtyRetryMs: 60,
+      wakeLostMs: 250,
+    });
+    await hub.start();
+
+    try {
+      // 1. Promptless vibe spawn wakes immediately once session_start sets atPrompt=true (0 completed turns)
+      const rob = await rpcCallOnce<AgentRecord>(hubSock, 'agent.spawn', {
+        name: 'Rob',
+        engine: 'vibe',
+        cwd: dir,
+      });
+      await runHookScript(
+        'vibe-hook.mjs',
+        'session_start',
+        { session_id: 'rob-sess-1', source: 'startup', model: 'mistral-5-0-flash' },
+        hooksSock,
+        rob.id,
+        { VIBE_HOME: dir },
+      );
+      assert.equal(hub.db.getAgent(rob.id)?.state, 'idle');
+      assert.equal(hub.db.getAgent(rob.id)?.atPrompt, true);
+      assert.equal(hub.db.getAgent(rob.id)?.model, 'mistral-5-0-flash');
+
+      await rpcCallOnce<MailRecord>(hubSock, 'mail.send', {
+        fromId: 'lucy',
+        toId: rob.id,
+        body: 'Review brief #640',
+      });
+      await waitFor(() => mockPtyd.wakes.some((w) => w.ptyId === rob.id), 1000);
+      assert.deepEqual(
+        mockPtyd.wakes.find((w) => w.ptyId === rob.id),
+        { ptyId: rob.id, text: 'fleacircus mail' },
+      );
+
+      // 2. Promptless claude spawn with mail queued BEFORE session_start wakes when session_start arrives
+      const claude = await rpcCallOnce<AgentRecord>(hubSock, 'agent.spawn', {
+        name: 'Sam',
+        engine: 'claude',
+        cwd: dir,
+      });
+      await rpcCallOnce<MailRecord>(hubSock, 'mail.send', {
+        fromId: 'lucy',
+        toId: claude.id,
+        body: 'Queued before boot',
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(mockPtyd.wakes.filter((w) => w.ptyId === claude.id).length, 0);
+
+      await runHookScript(
+        'claude-hook.mjs',
+        'SessionStart',
+        { source: 'startup' },
+        hooksSock,
+        claude.id,
+      );
+      await waitFor(() => mockPtyd.wakes.some((w) => w.ptyId === claude.id), 1000);
+
+      // 3. session.resume wakes after session_start without needing a manual turn first
+      const priorEva = hub.db.reserveAgentSpawn({
+        id: 'eva',
+        name: 'Eva',
+        engine: 'vibe',
+        cwd: dir,
+      });
+      hub.db.recordSessionActivity({
+        agent: priorEva,
+        sessionId: 'resumed-vibe-1',
+        incrementTurn: true,
+      });
+      hub.db.markAgentExited(priorEva.id, 'test');
+      const eva = await rpcCallOnce<AgentRecord>(hubSock, 'session.resume', {
+        engine: 'vibe',
+        sessionId: 'resumed-vibe-1',
+      });
+      await runHookScript(
+        'vibe-hook.mjs',
+        'session_start',
+        { session_id: 'resumed-vibe-1', source: 'resume' },
+        hooksSock,
+        eva.id,
+        { VIBE_HOME: dir },
+      );
+      await rpcCallOnce<MailRecord>(hubSock, 'mail.send', {
+        fromId: 'lucy',
+        toId: eva.id,
+        body: 'Welcome back',
+      });
+      await waitFor(() => mockPtyd.wakes.some((w) => w.ptyId === eva.id), 1000);
+
+      // 4. Prompt-bearing spawn still refuses wake before turn 1 completes and reports 'starting prompt'
+      const josh = await rpcCallOnce<AgentRecord>(hubSock, 'agent.spawn', {
+        name: 'Josh',
+        engine: 'claude',
+        cwd: dir,
+        prompt: 'Analyze ticket #4521',
+      });
+      await runHookScript(
+        'claude-hook.mjs',
+        'SessionStart',
+        { source: 'startup' },
+        hooksSock,
+        josh.id,
+      );
+      await rpcCallOnce<MailRecord>(hubSock, 'mail.send', {
+        fromId: 'lucy',
+        toId: josh.id,
+        body: 'Hold until initial prompt finishes',
+      });
+      await waitFor(async () => {
+        const list = await rpcCallOnce<AgentRecord[]>(hubSock, 'agent.list', {});
+        return list.find((a) => a.id === josh.id)?.wakeBlockedReason === 'starting prompt';
+      }, 1000);
+      assert.equal(mockPtyd.wakes.filter((w) => w.ptyId === josh.id).length, 0);
+
+      // Starting work clears 'starting prompt' and drains the pending mail inline
+      await runHookScript('claude-hook.mjs', 'UserPromptSubmit', {}, hooksSock, josh.id);
+      const afterStart = await rpcCallOnce<AgentRecord[]>(hubSock, 'agent.list', {});
+      assert.equal(afterStart.find((a) => a.id === josh.id)?.wakeBlockedReason, null);
+
+      // Fresh mail sent while working remains unread after stop_hook_active Stop and triggers wake
+      await rpcCallOnce<MailRecord>(hubSock, 'mail.send', {
+        fromId: 'lucy',
+        toId: josh.id,
+        body: 'Follow-up after initial prompt finishes',
+      });
+      await runHookScript(
+        'claude-hook.mjs',
+        'Stop',
+        { last_assistant_message: 'Initial analysis done.', stop_hook_active: true },
+        hooksSock,
+        josh.id,
+      );
+      await waitFor(() => mockPtyd.wakes.some((w) => w.ptyId === josh.id), 1000);
+
+      // 5. Idle/waiting agent with atPrompt=false and unread mail reports 'not at prompt' and clears on working
+      const nina = await rpcCallOnce<AgentRecord>(hubSock, 'agent.spawn', {
+        name: 'Nina',
+        engine: 'claude',
+        cwd: dir,
+      });
+      hub.db.setAgentState(nina.id, 'idle', { atPrompt: false });
+      await rpcCallOnce<MailRecord>(hubSock, 'mail.send', {
+        fromId: 'lucy',
+        toId: nina.id,
+        body: 'Waiting for prompt readiness',
+      });
+      await waitFor(async () => {
+        const list = await rpcCallOnce<AgentRecord[]>(hubSock, 'agent.list', {});
+        return list.find((a) => a.id === nina.id)?.wakeBlockedReason === 'not at prompt';
+      }, 1000);
+      assert.equal(mockPtyd.wakes.filter((w) => w.ptyId === nina.id).length, 0);
+
+      await runHookScript(
+        'claude-hook.mjs',
+        'PreToolUse',
+        { tool_name: 'Read' },
+        hooksSock,
+        nina.id,
+      );
+      const ninaWorking = await rpcCallOnce<AgentRecord[]>(hubSock, 'agent.list', {});
+      assert.equal(ninaWorking.find((a) => a.id === nina.id)?.wakeBlockedReason, null);
+
+      // Resolving atPrompt clears 'not at prompt' and wakes cleanly
+      hub.db.setAgentState(nina.id, 'idle', { atPrompt: false });
+      await runHookScript(
+        'claude-hook.mjs',
+        'SessionStart',
+        { source: 'resume' },
+        hooksSock,
+        nina.id,
+      );
+      await waitFor(() => mockPtyd.wakes.some((w) => w.ptyId === nina.id), 1000);
+      const ninaWoke = await rpcCallOnce<AgentRecord[]>(hubSock, 'agent.list', {});
+      assert.equal(ninaWoke.find((a) => a.id === nina.id)?.wakeBlockedReason, null);
+
+      // 6. 'wake lost' is NOT overwritten by 'not at prompt' when new mail arrives
+      await waitFor(async () => {
+        const list = await rpcCallOnce<AgentRecord[]>(hubSock, 'agent.list', {});
+        return list.find((a) => a.id === nina.id)?.wakeBlockedReason === 'wake lost';
+      }, 1000);
+      await rpcCallOnce<MailRecord>(hubSock, 'mail.send', {
+        fromId: 'lucy',
+        toId: nina.id,
+        body: 'Second mail while wake lost',
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      const ninaStillLost = await rpcCallOnce<AgentRecord[]>(hubSock, 'agent.list', {});
+      assert.equal(ninaStillLost.find((a) => a.id === nina.id)?.wakeBlockedReason, 'wake lost');
+    } finally {
+      await hub.stop();
+      await mockPtyd.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('aligns vibe-hook.mjs with Vibe 3.2.3 (source, model, meta.json fallback, subagent isolation, question_asked)', async () => {
+    await withTempHooks(async ({ db, dir, hooks, hooksSock }) => {
+      await hooks.start();
+      db.reserveAgentSpawn({ id: 'rob', name: 'Rob', engine: 'vibe', cwd: dir });
+      db.markSpawnRunning('rob', 123);
+
+      // session_start forwards model and source='clear' (resets waiting -> idle)
+      db.setAgentState('rob', 'waiting', { atPrompt: true });
+      const startRes = await runHookScript(
+        'vibe-hook.mjs',
+        'session_start',
+        { session_id: 'vibe-sess-1', source: 'clear', model: 'mistral-medium-3-5' },
+        hooksSock,
+        'rob',
+        { VIBE_HOME: dir },
+      );
+      assert.equal(startRes.code, 0);
+      assert.equal(startRes.stdout, '');
+      assert.equal(db.getAgent('rob')?.state, 'idle');
+      assert.equal(db.getAgent('rob')?.atPrompt, true);
+      assert.equal(db.getAgent('rob')?.sessionId, 'vibe-sess-1');
+      assert.equal(db.getAgent('rob')?.model, 'mistral-medium-3-5');
+
+      // pre_agent reads config.active_model from <VIBE_HOME>/logs/session/unified/<sessionId>/meta.json when input.model is omitted
+      const metaDir = join(dir, 'logs', 'session', 'unified', 'vibe-sess-1');
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(
+        join(metaDir, 'meta.json'),
+        JSON.stringify({ config: { active_model: 'mistral-5-0-flash' } }),
+        'utf8',
+      );
+      const preRes = await runHookScript(
+        'vibe-hook.mjs',
+        'pre_agent',
+        { session_id: 'vibe-sess-1', prompt: 'hello' },
+        hooksSock,
+        'rob',
+        { VIBE_HOME: dir },
+      );
+      assert.equal(preRes.code, 0);
+      assert.equal(preRes.stdout, '');
+      assert.equal(db.getAgent('rob')?.model, 'mistral-5-0-flash');
+      assert.equal(db.getAgent('rob')?.state, 'working');
+
+      // Subagent hook (parent_session_id set) exits 0 with empty stdout and never mutates parent or drains mail
+      db.sendMail({ fromId: 'lucy', toId: 'rob', body: 'Do not leak to subagent' });
+      const subRes = await runHookScript(
+        'vibe-hook.mjs',
+        'pre_agent',
+        {
+          session_id: 'sub-sess-99',
+          parent_session_id: 'vibe-sess-1',
+          prompt: 'subagent task',
+        },
+        hooksSock,
+        'rob',
+        { VIBE_HOME: dir },
+      );
+      assert.equal(subRes.code, 0);
+      assert.equal(subRes.stdout, '');
+      assert.equal(db.getAgent('rob')?.sessionId, 'vibe-sess-1');
+      assert.equal(db.unreadMailCount('rob'), 1);
+
+      // notification question_asked transitions to waiting with atPrompt=false
+      const qRes = await runHookScript(
+        'vibe-hook.mjs',
+        'notification',
+        {
+          session_id: 'vibe-sess-1',
+          notification_type: 'question_asked',
+          message: 'Which option should I use?',
+        },
+        hooksSock,
+        'rob',
+        { VIBE_HOME: dir },
+      );
+      assert.equal(qRes.code, 0);
+      assert.equal(qRes.stdout, '');
+      assert.equal(db.getAgent('rob')?.state, 'waiting');
+      assert.equal(db.getAgent('rob')?.atPrompt, false);
+    });
   });
 });
 

@@ -550,6 +550,46 @@ describe('HubDb invariants', () => {
       db.recordTurnCompleted('phyllis');
       assert.equal(db.hasCompletedTurn('phyllis'), true);
 
+      // isAwaitingInitialPrompt tracks only the latest spawn and clears after turn.completed
+      const promptless = db.reserveAgentSpawn({
+        id: 'tina',
+        name: 'Tina',
+        engine: 'vibe',
+        cwd: '/tmp',
+      });
+      assert.equal(db.isAwaitingInitialPrompt(promptless.id), false);
+      db.markAgentExited(promptless.id, 'test');
+
+      db.reserveAgentSpawn({
+        id: 'tina',
+        name: 'Tina',
+        engine: 'claude',
+        cwd: '/tmp',
+        hasInitialPrompt: true,
+      });
+      assert.equal(db.isAwaitingInitialPrompt('tina'), true);
+      db.recordTurnCompleted('tina');
+      assert.equal(db.isAwaitingInitialPrompt('tina'), false);
+      db.markAgentExited('tina', 'test');
+
+      // Respawning with hasInitialPrompt: true resets back to awaiting; omitting clears it
+      db.reserveAgentSpawn({
+        id: 'tina',
+        name: 'Tina',
+        engine: 'claude',
+        cwd: '/tmp',
+        hasInitialPrompt: true,
+      });
+      assert.equal(db.isAwaitingInitialPrompt('tina'), true);
+      db.markAgentExited('tina', 'test');
+      db.reserveAgentSpawn({
+        id: 'tina',
+        name: 'Tina',
+        engine: 'vibe',
+        cwd: '/tmp',
+      });
+      assert.equal(db.isAwaitingInitialPrompt('tina'), false);
+
       // 2. drainMailInFlight -> still unread until ackInFlightMail
       const firstDrain = db.drainMailInFlight('phyllis', { now: 100_000 });
       assert.equal(firstDrain.overflow, false);

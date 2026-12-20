@@ -186,6 +186,10 @@ export class HubServer {
       },
       onWorkingActivity: (agentId) => {
         this.armSilenceTimer(agentId);
+        const reason = this.wakeBlockedReasons.get(agentId);
+        if (reason === 'not at prompt' || reason === 'starting prompt') {
+          this.setWakeBlockedReason(agentId, null);
+        }
       },
       onPromptSubmitted: (agentId, info) => {
         this.clearWakeCheckTimer(agentId);
@@ -672,6 +676,7 @@ export class HubServer {
             sessionId: initialSessionId,
             extraArgs: persistedExtraArgs,
             ptydPid: this.ptyd.ptydPid,
+            hasInitialPrompt: Boolean(prompt || promptFile),
           });
           this.hooks.clearPointerHistory(reserved.id);
           this.wakeTimestamps.delete(reserved.id);
@@ -1254,13 +1259,26 @@ export class HubServer {
     }
 
     if (
-      (target.state !== 'idle' && target.state !== 'waiting') ||
-      !target.atPrompt ||
       ENGINE_TRAITS[target.engine].idleDelivery !== 'pty' ||
-      !this.db.hasCompletedTurn(agentId) ||
       this.wakeInFlight.has(agentId) ||
       this.wakeLostTimers.has(agentId)
     ) {
+      return;
+    }
+
+    if (target.state !== 'idle' && target.state !== 'waiting') {
+      return;
+    }
+
+    if (!target.atPrompt) {
+      if (this.wakeBlockedReasons.get(agentId) !== 'wake lost') {
+        this.setWakeBlockedReason(agentId, 'not at prompt');
+      }
+      return;
+    }
+
+    if (this.db.isAwaitingInitialPrompt(agentId)) {
+      this.setWakeBlockedReason(agentId, 'starting prompt');
       return;
     }
 

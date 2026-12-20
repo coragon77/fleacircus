@@ -649,6 +649,7 @@ export class HubDb {
     sessionId?: string | null;
     extraArgs?: string[];
     ptydPid?: number | null;
+    hasInitialPrompt?: boolean;
   }): AgentRecord {
     const rawName = o.name?.trim() ?? '';
     const rawId = o.id?.trim() ?? '';
@@ -822,6 +823,7 @@ export class HubDb {
         cwd: o.cwd,
         seat,
         skin,
+        hasInitialPrompt: Boolean(o.hasInitialPrompt),
       });
       const created = this.getAgent(id);
       if (!created) throw new Error(`failed to load spawned agent: ${id}`);
@@ -1389,6 +1391,45 @@ export class HubDb {
       )
       .get(agentId, agentId) as { ok: number } | undefined;
     return row !== undefined;
+  }
+
+  /**
+   * Return true if the agent's latest spawn carried an initial `--prompt`/`--prompt-file`
+   * and no `turn.completed` event has been recorded since that spawn.
+   */
+  isAwaitingInitialPrompt(agentId: string): boolean {
+    const spawnRow = this.db
+      .prepare(
+        `SELECT id, payload FROM events
+         WHERE agent_id = ? AND kind = 'agent.spawn'
+         ORDER BY id DESC
+         LIMIT 1`,
+      )
+      .get(agentId) as { id: number; payload: string } | undefined;
+    if (!spawnRow) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(spawnRow.payload);
+    } catch {
+      return false;
+    }
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      (parsed as { hasInitialPrompt?: unknown }).hasInitialPrompt !== true
+    ) {
+      return false;
+    }
+    const turnRow = this.db
+      .prepare(
+        `SELECT 1 AS ok FROM events
+         WHERE agent_id = ?
+           AND kind = 'turn.completed'
+           AND id > ?
+         LIMIT 1`,
+      )
+      .get(agentId, spawnRow.id) as { ok: number } | undefined;
+    return turnRow === undefined;
   }
 
   /** Mark a single mail read by ID (e.g. when `mail --wait` delivers directly to a waiter). */

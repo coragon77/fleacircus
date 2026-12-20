@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   DRAIN_HOOK_TIMEOUT_MS,
@@ -10,11 +10,46 @@ import {
   trimPromptPreview,
 } from './hook-client.mjs';
 
+function asNonEmptyString(val) {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function isSafePathSegment(val) {
+  if (typeof val !== 'string' || !val) return false;
+  if (val === '.' || val === '..') return false;
+  if (val.includes('/') || val.includes('\\') || val.includes('..') || val.includes('\0')) {
+    return false;
+  }
+  return true;
+}
+
+function readVibeSessionModel(sessionId) {
+  if (!process.env.VIBE_HOME || !isSafePathSegment(sessionId)) return undefined;
+  try {
+    const metaPath = join(
+      process.env.VIBE_HOME,
+      'logs',
+      'session',
+      'unified',
+      sessionId,
+      'meta.json',
+    );
+    const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+    return (
+      asNonEmptyString(meta?.config?.active_model) ?? asNonEmptyString(meta?.config?.model_name)
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 function fallbackPointer(n) {
   return `You have ${n} unread fleacircus mail${n === 1 ? '' : 's'}. Run \`fleacircus inbox\` to read ${n === 1 ? 'it' : 'them'}.`;
 }
 
-// Note: `pre_agent` is a strict hook in Vibe 3.1.5 — on ANY error or when there is nothing to
+// Note: `pre_agent` is a strict hook in Vibe 3.1.5+ — on ANY error or when there is nothing to
 // inject, we must exit 0 with completely empty stdout.
 try {
   const rawEvent = process.argv[2] || '';
@@ -23,10 +58,17 @@ try {
   }
 
   const input = await readStdinJson();
+  // Subagent hooks inherit the parent's hook config in Vibe 3.2.3; ignore them so they never
+  // mutate parent state, sessionId, model, or drain parent mail.
+  if (asNonEmptyString(input.parent_session_id)) {
+    process.exit(0);
+  }
+
   const markerPath = process.env.VIBE_HOME ? join(process.env.VIBE_HOME, '.mail-delivered') : null;
 
   let normalized = null;
   let detail;
+  let source;
   let stopHookActive = Boolean(input.stop_hook_active || input.continuation_active);
   let lastText;
   let stopReason;
@@ -35,6 +77,7 @@ try {
   switch (rawEvent) {
     case 'session_start':
       normalized = 'session_start';
+      source = asNonEmptyString(input.source);
       break;
     case 'pre_agent':
       normalized = 'prompt_submit';
@@ -57,11 +100,12 @@ try {
       break;
     case 'notification': {
       const ntype = String(input.notification_type || input.type || '').toLowerCase();
-      // Only open a permission ask for permission/approval/elicitation notifications (ignore info toasts).
+      // Only open a wait for approval/permission/elicitation/question notifications (ignore info toasts).
       if (
         ntype.includes('permission') ||
         ntype.includes('approval') ||
-        ntype.includes('elicitation')
+        ntype.includes('elicitation') ||
+        ntype.includes('question')
       ) {
         normalized = 'permission_prompt';
         detail = String(input.message || input.detail || ntype);
@@ -84,9 +128,11 @@ try {
     rawEvent === 'post_agent' || rawEvent === 'pre_agent' ? DRAIN_HOOK_TIMEOUT_MS : undefined;
 
   const sessionId =
-    (typeof input.session_id === 'string' && input.session_id.trim()) ||
-    (typeof input.sessionId === 'string' && input.sessionId.trim()) ||
-    undefined;
+    asNonEmptyString(input.session_id) || asNonEmptyString(input.sessionId) || undefined;
+  let model = asNonEmptyString(input.model);
+  if (!model && sessionId && (rawEvent === 'pre_agent' || rawEvent === 'post_agent')) {
+    model = readVibeSessionModel(sessionId);
+  }
 
   const reply = await sendHookEvent(
     {
@@ -94,6 +140,8 @@ try {
       event: normalized,
       tool: typeof input.tool_name === 'string' ? input.tool_name : undefined,
       detail,
+      source,
+      model,
       sessionId,
       stopHookActive,
       lastText,
