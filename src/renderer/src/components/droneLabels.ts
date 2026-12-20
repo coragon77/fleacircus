@@ -137,6 +137,8 @@ export function resolveEffectiveViewerTab(activeTab: ViewerTab, hasBoard: boolea
   return activeTab === 'board' && hasBoard ? 'board' : 'transcript';
 }
 
+const CLAUDE_RESUMABLE_ID_RE = /^a.+-([0-9a-f]{16})$/i;
+
 export function getDroneViewerMeta(
   worker: Pick<
     SwarmWorkerRecord,
@@ -165,8 +167,14 @@ export function getDroneViewerMeta(
     subLineParts.push(`workspace: ${ws}`);
   }
   if (trimmedConvId.length > 0) {
-    const shortId = trimmedConvId.length > 8 ? `${trimmedConvId.slice(0, 8)}…` : trimmedConvId;
-    const idPrefix = isSubagent && worker.engine === 'claude' ? 'agent' : 'conv';
+    const isClaudeSubagent = isSubagent && worker.engine === 'claude';
+    const resumableMatch = isClaudeSubagent ? CLAUDE_RESUMABLE_ID_RE.exec(trimmedConvId) : null;
+    const shortId = resumableMatch?.[1]
+      ? resumableMatch[1].slice(0, 8)
+      : trimmedConvId.length > 8
+        ? `${trimmedConvId.slice(0, 8)}…`
+        : trimmedConvId;
+    const idPrefix = isClaudeSubagent ? 'agent' : 'conv';
     subLineParts.push(`${idPrefix} ${shortId}`);
   }
 

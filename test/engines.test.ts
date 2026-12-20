@@ -57,6 +57,8 @@ describe('4-engine launchers and hook scripts', () => {
         hooks: Record<string, Array<{ matcher?: string; hooks: Array<{ command: string }> }>>;
       };
       assert.ok(clJson.hooks.SessionStart && clJson.hooks.Stop && clJson.hooks.Notification);
+      assert.equal(clJson.hooks.SessionEnd?.[0]?.matcher, undefined);
+      assert.match(clJson.hooks.SessionEnd?.[0]?.hooks[0]?.command ?? '', /SessionEnd$/);
       // Issue #4: subagent + teammate lifecycle hooks (matcher-less) and PostToolUseFailure (`matcher: '*'`)
       assert.equal(clJson.hooks.SubagentStart?.[0]?.matcher, undefined);
       assert.match(clJson.hooks.SubagentStart?.[0]?.hooks[0]?.command ?? '', /SubagentStart$/);

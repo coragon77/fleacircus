@@ -315,6 +315,26 @@ describe('droneLabels helpers', () => {
     assert.equal(claudeIdleSub.canCopyAgyResume, false);
     assert.equal(claudeIdleSub.resumeCommand, null);
 
+    // M4: Claude 2.1.334 resumable teammate ID `a<name>-<16hex>` formats hex suffix cleanly
+    const claudeResumableTeammate = getDroneViewerMeta(
+      makeWorker({
+        kind: 'subagent',
+        engine: 'claude',
+        name: 'philosophy-b1-final',
+        conversationId: 'aphilosophy-b1-final-ce069f63f69ad805',
+        workspaceMode: 'worktree',
+        phase: 'RUNNING',
+        wakeMode: 'working',
+        state: 'working',
+      }),
+      'Jim',
+      'Desk 11',
+    );
+    assert.equal(
+      claudeResumableTeammate.subLineText,
+      'Desk 11 · workspace: worktree · agent ce069f63',
+    );
+
     const claudeEmptyPhaseWaiting = getDroneViewerMeta(
       makeWorker({
         kind: 'subagent',

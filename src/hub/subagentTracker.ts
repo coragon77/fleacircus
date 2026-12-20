@@ -39,6 +39,7 @@ const PARENT_CORRELATION_TAIL_BYTES = 2 * 1024 * 1024;
 const MEMBERS_MAX_BYTES = 512 * 1024;
 const MAX_SUBAGENT_NAME_LEN = 40;
 const TRACKED_ID_RE = /^[A-Za-z0-9._:@-]+$/;
+const IMPLICIT_SESSION_TEAM_RE = /^session-[0-9a-f]{8}$/i;
 const CREATED_SUBAGENT_JSON_RE = /Created the following subagent:\s*(\{[\s\S]*?\})/;
 const CREATED_CONVERSATION_ID_RE = /"conversationId"\s*:\s*"([^"]+)"/;
 
@@ -48,6 +49,7 @@ export interface SubagentMetadata {
   model?: string | null;
   workspaceMode?: string | null;
   teamName?: string | null;
+  isTeammate?: boolean;
   finished?: boolean;
 }
 
@@ -76,6 +78,7 @@ export interface TrackedSubagentEntry {
   model: string | null;
   workspaceMode: string | null;
   teamName: string | null;
+  isTeammate: boolean;
   state: SwarmWorkerState;
   activity: string | null;
   hookActivity: string | null;
@@ -566,6 +569,31 @@ export class SubagentTracker {
     const adapter = this.adapters.get(parentAgent.engine);
 
     if (payload.event === 'subagent_stop') {
+      const existing = this.entries.get(id);
+      if (!existing) return;
+      if (payload.stopReason === 'error') {
+        this.deleteEntry(id, true);
+        return;
+      }
+      const stopTranscriptPath = asNonEmptyString(payload.transcriptPath);
+      if (stopTranscriptPath) existing.transcriptPath = stopTranscriptPath;
+      const meta = adapter?.resolveMetadata?.(existing);
+      this.applyMetadata(existing, meta);
+      const isTeammate = existing.isTeammate || Boolean(existing.teamName);
+      if (isTeammate && meta?.finished !== true) {
+        const nowMs = this.now();
+        existing.isTeammate = true;
+        existing.state = 'waiting';
+        existing.activity = 'Idle';
+        existing.hookActivity = 'Idle';
+        existing.hookActivityAt = nowMs;
+        existing.lastHookAt = nowMs;
+        existing.updatedAt = Math.max(existing.updatedAt, nowMs);
+        if (existing.visible) {
+          this.emitIfChanged();
+        }
+        return;
+      }
       this.deleteEntry(id, true);
       return;
     }
@@ -608,6 +636,7 @@ export class SubagentTracker {
         model: hookModel,
         workspaceMode: hookWorkspaceMode,
         teamName: hookTeam,
+        isTeammate: Boolean(hookTeam) || hookState === 'waiting',
         state: hookState ?? 'working',
         activity: null,
         hookActivity: null,
@@ -643,10 +672,15 @@ export class SubagentTracker {
         entry.role = hookRole;
       }
       if (hookWorkspaceMode) entry.workspaceMode = hookWorkspaceMode;
-      if (hookTeam) entry.teamName = hookTeam;
+      if (hookTeam) {
+        entry.teamName = hookTeam;
+        entry.isTeammate = true;
+      }
       if (hookState) {
         entry.state = hookState;
-        if (hookState === 'working' && entry.hookActivity === 'Idle') {
+        if (hookState === 'waiting') {
+          entry.isTeammate = true;
+        } else if (hookState === 'working' && entry.hookActivity === 'Idle') {
           entry.hookActivity = null;
         }
       }
@@ -676,7 +710,11 @@ export class SubagentTracker {
     }
 
     if (entry.visible) {
-      this.applyAdapterRefresh(entry, adapter);
+      const { finished } = this.applyAdapterRefresh(entry, adapter);
+      if (finished) {
+        this.deleteEntry(id, true);
+        return;
+      }
       this.emitIfChanged();
       return;
     }
@@ -739,10 +777,10 @@ export class SubagentTracker {
     for (const [id, entry] of [...this.entries.entries()]) {
       if (entry.parentAgentId !== parentAgentId) continue;
       if (activeSet.has(entry.subagentId)) continue;
-      if (entry.state === 'waiting' && entry.teamName) continue;
 
       const adapter = this.adapters.get(entry.engine);
       const meta = adapter?.resolveMetadata?.(entry);
+      this.applyMetadata(entry, meta);
       const act = adapter?.readActivity(entry);
       if (act && act.mtimeMs > entry.lastActivityMtimeMs) {
         entry.lastActivityMtimeMs = act.mtimeMs;
@@ -753,17 +791,19 @@ export class SubagentTracker {
         continue;
       }
 
-      if (!entry.teamName) {
-        const lastSeen = Math.max(entry.lastHookAt, entry.lastActivityMtimeMs);
-        if (nowMs - lastSeen >= this.parentStopGraceMs) {
-          if (this.deleteEntry(id, false)) removedVisible = true;
-        }
+      // Teammates never appear in Stop.background_tasks activeSubagentIds (type === 'teammate'
+      // uses a random task id), so exempt them from the non-teammate grace reap.
+      if (entry.isTeammate || Boolean(entry.teamName)) {
+        continue;
+      }
+
+      const lastSeen = Math.max(entry.lastHookAt, entry.lastActivityMtimeMs);
+      if (nowMs - lastSeen >= this.parentStopGraceMs) {
+        if (this.deleteEntry(id, false)) removedVisible = true;
       }
     }
 
-    if (removedVisible) {
-      this.emitIfChanged();
-    }
+    this.emitIfChanged();
     return removedVisible;
   }
 
@@ -782,9 +822,14 @@ export class SubagentTracker {
         continue;
       }
 
-      this.applyAdapterRefresh(entry, adapter);
+      const { finished } = this.applyAdapterRefresh(entry, adapter);
+      if (finished) {
+        this.deleteEntry(id, false);
+        continue;
+      }
 
-      const isParkedTeammate = entry.state === 'waiting' && Boolean(entry.teamName);
+      const isParkedTeammate =
+        entry.state === 'waiting' && (entry.isTeammate || Boolean(entry.teamName));
       const lastSeen = Math.max(entry.lastHookAt, entry.lastActivityMtimeMs);
       if (!isParkedTeammate && nowMs - lastSeen > this.orphanTtlMs) {
         this.deleteEntry(id, false);
@@ -813,9 +858,13 @@ export class SubagentTracker {
     const transcript = adapter
       ? adapter.readTranscript(entry, MAX_DETAIL_STEPS)
       : { steps: [], truncated: false };
+    const swarmTitle =
+      entry.teamName && !IMPLICIT_SESSION_TEAM_RE.test(entry.teamName)
+        ? `Team ${entry.teamName}`
+        : '';
     return {
       worker: buildWorkerRecord(entry),
-      swarmTitle: entry.teamName ? `Team ${entry.teamName}` : '',
+      swarmTitle,
       steps: transcript.steps,
       board: [],
       truncatedTranscript: transcript.truncated,
@@ -835,7 +884,11 @@ export class SubagentTracker {
       this.deleteEntry(id, false);
       return;
     }
-    this.applyAdapterRefresh(entry, adapter);
+    const { finished } = this.applyAdapterRefresh(entry, adapter);
+    if (finished) {
+      this.deleteEntry(id, false);
+      return;
+    }
     entry.droneIndex = this.assignDroneIndex(entry.parentAgentId);
     entry.visible = true;
     this.emitIfChanged();
@@ -853,22 +906,42 @@ export class SubagentTracker {
     return chosen;
   }
 
+  private applyMetadata(
+    entry: TrackedSubagentEntry,
+    meta: SubagentMetadata | null | undefined,
+  ): void {
+    if (!meta) return;
+    if (meta.name && (!entry.metadataResolved || entry.name === shortId(entry.subagentId))) {
+      entry.name = truncateText(meta.name, MAX_SUBAGENT_NAME_LEN);
+      entry.metadataResolved = true;
+    }
+    if (
+      meta.role &&
+      (!entry.metadataResolved || entry.role === 'subagent' || entry.role === 'teammate')
+    ) {
+      entry.role = meta.role;
+    }
+    if (!entry.model && meta.model) {
+      entry.model = meta.model;
+    }
+    if (meta.workspaceMode && !entry.workspaceMode) {
+      entry.workspaceMode = meta.workspaceMode;
+    }
+    if (meta.teamName && !entry.teamName) {
+      entry.teamName = meta.teamName;
+    }
+    if (meta.isTeammate || meta.teamName) {
+      entry.isTeammate = true;
+    }
+  }
+
   private applyAdapterRefresh(
     entry: TrackedSubagentEntry,
     adapter: SubagentEngineAdapter | undefined,
-  ): void {
-    if (!adapter) return;
-    if (!entry.metadataResolved && adapter.resolveMetadata) {
-      const meta = adapter.resolveMetadata(entry);
-      if (meta) {
-        if (meta.name) entry.name = meta.name;
-        if (meta.role) entry.role = meta.role;
-        if (!entry.model && meta.model) entry.model = meta.model;
-        if (meta.workspaceMode) entry.workspaceMode = meta.workspaceMode;
-        if (meta.teamName && !entry.teamName) entry.teamName = meta.teamName;
-        if (meta.name || meta.role) entry.metadataResolved = true;
-      }
-    }
+  ): { finished: boolean } {
+    if (!adapter) return { finished: false };
+    const meta = adapter.resolveMetadata?.(entry);
+    this.applyMetadata(entry, meta);
     const act = adapter.readActivity(entry);
     if (act.mtimeMs > entry.lastActivityMtimeMs) {
       entry.lastActivityMtimeMs = act.mtimeMs;
@@ -879,7 +952,9 @@ export class SubagentTracker {
     if (act.state) {
       entry.state = act.state;
     }
-    if (entry.hookActivity && entry.hookActivityAt >= act.mtimeMs) {
+    if (entry.isTeammate && entry.state === 'waiting' && entry.hookActivity === 'Idle') {
+      entry.activity = 'Idle';
+    } else if (entry.hookActivity && entry.hookActivityAt >= act.mtimeMs) {
       entry.activity = entry.hookActivity;
     } else if (act.activity) {
       entry.activity = act.activity;
@@ -889,6 +964,7 @@ export class SubagentTracker {
       entry.activity = null;
     }
     entry.updatedAt = Math.max(entry.updatedAt, entry.lastHookAt, entry.lastActivityMtimeMs);
+    return { finished: meta?.finished === true || act.finished === true };
   }
 
   private deleteEntry(id: string, notify: boolean): boolean {

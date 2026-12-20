@@ -31,6 +31,14 @@ function isSafePathSegment(val) {
   return true;
 }
 
+function teamFromTeammateId(val) {
+  const s = asNonEmptyString(val);
+  if (!s) return undefined;
+  const at = s.lastIndexOf('@');
+  if (at <= 0 || at >= s.length - 1) return undefined;
+  return asNonEmptyString(s.slice(at + 1));
+}
+
 function fallbackPointer(n) {
   return `You have ${n} unread fleacircus mail${n === 1 ? '' : 's'}. Run \`fleacircus inbox\` to read ${n === 1 ? 'it' : 'them'}.`;
 }
@@ -90,17 +98,15 @@ if (rawEvent === 'SubagentStop') {
 }
 
 if (rawEvent === 'TeammateIdle') {
+  if (!subagentId) process.exit(0);
   const teammateName = asNonEmptyString(input.teammate_name);
   const teamName = asNonEmptyString(input.team_name);
-  const effectiveId =
-    subagentId || (teammateName && teamName ? `${teammateName}@${teamName}` : undefined);
-  if (!effectiveId) process.exit(0);
   await sendHookEvent({
     engine: 'claude',
     event: 'subagent_activity',
-    subagentId: effectiveId,
+    subagentId,
     parentSessionId: sessionId,
-    transcriptPath: deriveSubagentTranscriptPath(effectiveId, input.agent_transcript_path),
+    transcriptPath: deriveSubagentTranscriptPath(subagentId, input.agent_transcript_path),
     subagentState: 'waiting',
     subagentName: teammateName,
     subagentTeam: teamName,
@@ -169,6 +175,9 @@ switch (rawEvent) {
     normalized = 'session_start';
     source = typeof input.source === 'string' ? input.source : undefined;
     break;
+  case 'SessionEnd':
+    normalized = 'session_end';
+    break;
   case 'UserPromptSubmit': {
     normalized = 'prompt_submit';
     const rawPrompt = typeof input.prompt === 'string' ? input.prompt.trimStart() : '';
@@ -192,8 +201,13 @@ switch (rawEvent) {
       input.tool_name === 'Agent' &&
       (status === 'teammate_spawned' || status === 'async_launched')
     ) {
+      // In Claude Code 2.1.334, in-process teammates run under resumableAgentId (`agent_id` / `agentId`:
+      // `a<name>-<16hex>`), while `teammate_id` is `name@team`. Prefer `agent_id`/`agentId` and fall back
+      // to `teammate_id` only if neither is present (e.g. split-pane or legacy payloads).
       const spawnedId =
-        asNonEmptyString(toolResp.teammate_id) || asNonEmptyString(toolResp.agentId);
+        asNonEmptyString(toolResp.agent_id) ||
+        asNonEmptyString(toolResp.agentId) ||
+        asNonEmptyString(toolResp.teammate_id);
       if (spawnedId) {
         spawnedSubagentPayload = {
           engine: 'claude',
@@ -203,15 +217,22 @@ switch (rawEvent) {
           transcriptPath: deriveSubagentTranscriptPath(spawnedId, toolResp.agent_transcript_path),
           subagentName:
             asNonEmptyString(toolResp.name) ||
-            asNonEmptyString(toolResp.description) ||
             asNonEmptyString(toolIn?.name) ||
+            asNonEmptyString(toolResp.description) ||
             asNonEmptyString(toolIn?.description),
-          subagentTeam: asNonEmptyString(toolResp.team_name) || asNonEmptyString(toolIn?.team_name),
+          subagentTeam:
+            asNonEmptyString(toolResp.team_name) ||
+            asNonEmptyString(toolIn?.team_name) ||
+            teamFromTeammateId(toolResp.teammate_id),
           subagentRole:
+            asNonEmptyString(toolResp.agent_type) ||
             asNonEmptyString(toolResp.agentType) ||
             asNonEmptyString(toolIn?.subagent_type) ||
             (status === 'teammate_spawned' ? 'teammate' : undefined),
-          model: asNonEmptyString(toolResp.resolvedModel) || asNonEmptyString(toolIn?.model),
+          model:
+            asNonEmptyString(toolResp.resolvedModel) ||
+            asNonEmptyString(toolResp.model) ||
+            asNonEmptyString(toolIn?.model),
           subagentWorkspaceMode: asNonEmptyString(toolIn?.isolation),
           subagentState: 'working',
         };

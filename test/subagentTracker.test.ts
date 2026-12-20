@@ -484,16 +484,36 @@ describe('SubagentTracker', () => {
     }
   });
 
-  it('accepts @ in teammate IDs, toggles working/waiting phase, keeps parked teammates alive, and reconciles orphans on parent Stop', () => {
+  it('parks teammates on SubagentStop (B2), reaps on StopFailure/finished (R1), preserves busy teammates across parent Stop (R2), and suppresses implicit session-* team titles (M4)', () => {
     let nowMs = 10_000;
     let finishedSub = false;
+    let finishedAlice = false;
+    const aliceId = 'aalice-0123456789abcdef';
+    const implicitId = 'aphilosophy-b1-final-ce069f63f69ad805';
     const claudeAdapter: SubagentEngineAdapter = {
       engine: 'claude',
-      resolveMetadata: (entry) =>
-        entry.subagentId === 'sub-finished' ? { finished: finishedSub } : null,
+      resolveMetadata: (entry) => {
+        if (entry.subagentId === 'sub-finished') return { finished: finishedSub };
+        if (entry.subagentId === aliceId) return { finished: finishedAlice };
+        if (entry.subagentId === implicitId) {
+          return {
+            name: 'philosophy-b1-final',
+            teamName: 'session-34b17d01',
+            isTeammate: true,
+            workspaceMode: 'worktree',
+            role: 'Explore',
+          };
+        }
+        return null;
+      },
       readActivity: (entry) => ({
         activity: null,
-        finished: entry.subagentId === 'sub-finished' ? finishedSub : undefined,
+        finished:
+          entry.subagentId === 'sub-finished'
+            ? finishedSub
+            : entry.subagentId === aliceId
+              ? finishedAlice
+              : undefined,
         mtimeMs: 0,
       }),
       readTranscript: () => ({ steps: [], truncated: false }),
@@ -510,48 +530,52 @@ describe('SubagentTracker', () => {
     });
     const parent = makeAgent({ id: 'molly', name: 'Molly', engine: 'claude' });
 
-    // 1. Teammate with `@` ID + worktree + teamName
+    // 1. Teammate with 2.1.334 resumable ID + worktree + explicit teamName
     tracker.handleHookEvent(parent, {
       agentId: 'molly',
       engine: 'claude',
       event: 'subagent_start',
-      subagentId: 'alice@myteam',
+      subagentId: aliceId,
       subagentName: 'Alice',
       subagentTeam: 'myteam',
       subagentRole: 'reviewer',
       subagentWorkspaceMode: 'worktree',
       subagentState: 'working',
     });
-    let alice = tracker.listWorkers().find((w) => w.conversationId === 'alice@myteam');
+    let alice = tracker.listWorkers().find((w) => w.conversationId === aliceId);
     assert.ok(alice);
+    const initialDroneIndex = alice.droneIndex;
     assert.equal(alice.phase, 'RUNNING');
     assert.equal(alice.state, 'working');
     assert.equal(alice.workspaceMode, 'worktree');
     assert.equal(tracker.getWorkerDetail(alice.id)?.swarmTitle, 'Team myteam');
 
-    // TeammateIdle parks Alice (`waiting` / `IDLE`) and preserves her across orphanTtlMs!
+    // B2: Per-turn SubagentStop parks teammate in waiting/IDLE in place (no delete/recreate, same droneIndex)
     tracker.handleHookEvent(parent, {
       agentId: 'molly',
       engine: 'claude',
-      event: 'subagent_activity',
-      subagentId: 'alice@myteam',
-      subagentState: 'waiting',
-      subagentTeam: 'myteam',
-      detail: 'Idle',
+      event: 'subagent_stop',
+      subagentId: aliceId,
+      stopReason: 'normal',
     });
-    alice = tracker.listWorkers().find((w) => w.conversationId === 'alice@myteam');
-    assert.equal(alice?.state, 'waiting');
-    assert.equal(alice?.phase, 'IDLE');
-    assert.equal(alice?.activity, 'Idle');
+    alice = tracker.listWorkers().find((w) => w.conversationId === aliceId);
+    assert.ok(alice);
+    assert.equal(alice.droneIndex, initialDroneIndex);
+    assert.equal(alice.name, 'Alice');
+    assert.equal(alice.role, 'reviewer');
+    assert.equal(alice.state, 'waiting');
+    assert.equal(alice.phase, 'IDLE');
+    assert.equal(alice.activity, 'Idle');
 
+    // Parked teammate survives orphanTtlMs while not finished
     nowMs = 20_000;
     tracker.refreshNow();
     assert.equal(
-      tracker.listWorkers().some((w) => w.conversationId === 'alice@myteam'),
+      tracker.listWorkers().some((w) => w.conversationId === aliceId),
       true,
     );
 
-    // 2. Active, finished, and stale-orphan non-teammate subagents
+    // 2. Active, finished, stale-orphan plain subagents + busy implicit-team teammate (R2 + M4)
     tracker.handleHookEvent(parent, {
       agentId: 'molly',
       engine: 'claude',
@@ -570,6 +594,19 @@ describe('SubagentTracker', () => {
       event: 'subagent_start',
       subagentId: 'sub-stale',
     });
+    // Starts without teamName on the hook; adapter metadata supplies session-34b17d01 + isTeammate + worktree
+    tracker.handleHookEvent(parent, {
+      agentId: 'molly',
+      engine: 'claude',
+      event: 'subagent_start',
+      subagentId: implicitId,
+    });
+    const implicitWorker = tracker.listWorkers().find((w) => w.conversationId === implicitId);
+    assert.ok(implicitWorker);
+    assert.equal(implicitWorker.name, 'philosophy-b1-final');
+    assert.equal(implicitWorker.workspaceMode, 'worktree');
+    // M4: implicit session-<8hex> team title is suppressed
+    assert.equal(tracker.getWorkerDetail(implicitWorker.id)?.swarmTitle, '');
 
     // Fresh parent Stop within grace window: only confirmed `finished: true` is reaped
     finishedSub = true;
@@ -577,15 +614,42 @@ describe('SubagentTracker', () => {
     tracker.reconcileParentStop('molly', ['sub-active']);
     assert.deepEqual(
       tracker.listWorkers().map((w) => w.conversationId),
-      ['alice@myteam', 'sub-active', 'sub-stale'],
+      [aliceId, implicitId, 'sub-active', 'sub-stale'],
     );
 
-    // After grace window passes, stale non-teammate subagent is reaped while active & parked teammate stay
+    // After grace window passes, stale plain subagent is reaped while active, parked Alice,
+    // and busy implicit teammate (R2) all survive!
     nowMs = 26_000;
     tracker.reconcileParentStop('molly', ['sub-active']);
     assert.deepEqual(
       tracker.listWorkers().map((w) => w.conversationId),
-      ['alice@myteam', 'sub-active'],
+      [aliceId, implicitId, 'sub-active'],
+    );
+
+    // Plain subagent SubagentStop deletes immediately (B2)
+    tracker.handleHookEvent(parent, {
+      agentId: 'molly',
+      engine: 'claude',
+      event: 'subagent_stop',
+      subagentId: 'sub-active',
+      stopReason: 'normal',
+    });
+    assert.equal(
+      tracker.listWorkers().some((w) => w.conversationId === 'sub-active'),
+      false,
+    );
+
+    // StopFailure (`stopReason: 'error'`) hard-deletes teammate immediately (B2)
+    tracker.handleHookEvent(parent, {
+      agentId: 'molly',
+      engine: 'claude',
+      event: 'subagent_stop',
+      subagentId: implicitId,
+      stopReason: 'error',
+    });
+    assert.equal(
+      tracker.listWorkers().some((w) => w.conversationId === implicitId),
+      false,
     );
 
     // Next PreToolUse flips parked Alice back to working / RUNNING
@@ -593,15 +657,28 @@ describe('SubagentTracker', () => {
       agentId: 'molly',
       engine: 'claude',
       event: 'subagent_activity',
-      subagentId: 'alice@myteam',
+      subagentId: aliceId,
       subagentState: 'working',
       tool: 'Read',
       detail: 'server.ts',
     });
-    alice = tracker.listWorkers().find((w) => w.conversationId === 'alice@myteam');
+    alice = tracker.listWorkers().find((w) => w.conversationId === aliceId);
     assert.equal(alice?.state, 'working');
     assert.equal(alice?.phase, 'RUNNING');
     assert.equal(alice?.activity, 'Read server.ts');
+
+    // Re-park Alice via SubagentStop, then mark finished: true -> refreshNow() reaps parked teammate immediately (R1)
+    tracker.handleHookEvent(parent, {
+      agentId: 'molly',
+      engine: 'claude',
+      event: 'subagent_stop',
+      subagentId: aliceId,
+      stopReason: 'normal',
+    });
+    assert.equal(tracker.listWorkers().length, 1);
+    finishedAlice = true;
+    tracker.refreshNow();
+    assert.deepEqual(tracker.listWorkers(), []);
 
     tracker.stop();
   });

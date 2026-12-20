@@ -241,6 +241,66 @@ describe('HookServer live activity speech bubbles', () => {
     }
   });
 
+  it('invokes onSessionEnd on session_end (without clobbering agent state) and on session_start with source clear', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-session-end-'));
+    const db = new HubDb(join(dir, 'fleacircus.db'));
+    const hooksSock = join(dir, 'hooks.sock');
+    const sessionEnds: string[] = [];
+    const changed: AgentRecord[] = [];
+    const hooks = new HookServer(hooksSock, db, {
+      onAgentChanged: (a) => changed.push(a),
+      onSessionEnd: (agentId) => sessionEnds.push(agentId),
+    });
+    try {
+      const molly = db.reserveAgentSpawn({ name: 'Molly', engine: 'claude', cwd: dir });
+      db.markSpawnRunning(molly.id, 3002);
+      db.setAgentState(molly.id, 'waiting', { atPrompt: true });
+
+      // session_start with source 'resume' or 'compact' does NOT fire onSessionEnd
+      hooks.processHook({
+        agentId: molly.id,
+        engine: 'claude',
+        event: 'session_start',
+        source: 'resume',
+      });
+      hooks.processHook({
+        agentId: molly.id,
+        engine: 'claude',
+        event: 'session_start',
+        source: 'compact',
+      });
+      assert.deepEqual(sessionEnds, []);
+
+      // session_end invokes onSessionEnd without altering agent state or atPrompt
+      changed.length = 0;
+      const endReply = hooks.processHook({
+        agentId: molly.id,
+        engine: 'claude',
+        event: 'session_end',
+      });
+      assert.equal(endReply.ok, true);
+      assert.deepEqual(sessionEnds, [molly.id]);
+      assert.equal(db.getAgent(molly.id)?.state, 'waiting');
+      assert.equal(db.getAgent(molly.id)?.atPrompt, true);
+      assert.equal(changed.length, 0);
+
+      // session_start with source 'clear' invokes onSessionEnd AND resets state to idle
+      hooks.processHook({
+        agentId: molly.id,
+        engine: 'claude',
+        event: 'session_start',
+        source: 'clear',
+      });
+      assert.deepEqual(sessionEnds, [molly.id, molly.id]);
+      assert.equal(db.getAgent(molly.id)?.state, 'idle');
+      assert.equal(db.getAgent(molly.id)?.atPrompt, true);
+    } finally {
+      await hooks.stop();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('clears activity and sets waiting (atPrompt=false) on permission_prompt and blocking tools, and honors Claude idle_prompt', async () => {
     await withTempHooks(async ({ db, hooks, hooksSock, changed }) => {
       await hooks.start();

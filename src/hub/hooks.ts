@@ -27,6 +27,8 @@ export interface HookServerCallbacks {
   onSubagentEvent?(agent: AgentRecord, payload: HookPayload): void;
   /** Called on parent `turn_end` when `activeSubagentIds` is reported (e.g. Claude `Stop.background_tasks`). */
   onParentStop?(agentId: string, activeSubagentIds: readonly string[]): void;
+  /** Called on parent `session_end` (`SessionEnd`) or `session_start` with `source === 'clear'` to drop stale subagents. */
+  onSessionEnd?(agentId: string): void;
 }
 
 const MAX_ACTIVITY_LEN = 22;
@@ -396,6 +398,9 @@ export class HookServer {
       }
 
       case 'session_start': {
+        if (payload.source === 'clear') {
+          this.cb.onSessionEnd?.(agent.id);
+        }
         const bgChanged = this.setBackgroundActive(agent.id, false);
         const actChanged = this.setActivity(agent.id, null);
         // `compact` keeps current state & atPrompt untouched; `clear` resets to idle;
@@ -414,6 +419,14 @@ export class HookServer {
           this.cb.onAgentChanged(this.attachActivity(res.agent));
         }
         this.cb.onHookProcessed?.(agent.id);
+        return { ok: true, unreadCount };
+      }
+
+      case 'session_end': {
+        this.cb.onSessionEnd?.(agent.id);
+        if (modelChanged) {
+          this.cb.onAgentChanged(this.attachActivity(modelUpdate.agent ?? agent));
+        }
         return { ok: true, unreadCount };
       }
 

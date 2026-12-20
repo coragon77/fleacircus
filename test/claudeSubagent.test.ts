@@ -54,6 +54,7 @@ function makeTrackedEntry(overrides: Partial<TrackedSubagentEntry> = {}): Tracke
     model: null,
     workspaceMode: null,
     teamName: null,
+    isTeammate: false,
     state: 'working',
     activity: null,
     hookActivity: null,
@@ -342,11 +343,26 @@ describe('createClaudeSubagentAdapter', () => {
       assert.equal(adapter.resolveMetadata?.(normalEntry)?.finished, true);
       assert.equal(adapter.readActivity(normalEntry).finished, true);
 
-      // Teammate resolves friendly name, role, model, teamName from config.json via `@team` suffix
+      // Teammate with 2.1.334 resumable ID resolves friendly name, role, model, teamName from .meta.json + config.json
+      const aliceRuntimeId = 'aalice-0123456789abcdef';
+      const aliceMetaPath = join(subagentsDir, `agent-${aliceRuntimeId}.meta.json`);
+      writeFileSync(
+        aliceMetaPath,
+        JSON.stringify({
+          name: 'Alice',
+          description: 'Very long prompt description that must not override name',
+          teamName: 'alpha',
+          taskKind: 'in_process_teammate',
+          spawnedAgentType: 'researcher',
+          worktreePath: '/tmp/wt-alice',
+          spawnedWithWorktree: true,
+        }),
+        'utf8',
+      );
       const teammateEntry = makeTrackedEntry({
-        id: 'subagent:molly:alice@alpha',
-        subagentId: 'alice@alpha',
-        transcriptPath: join(subagentsDir, 'agent-alice@alpha.jsonl'),
+        id: `subagent:molly:${aliceRuntimeId}`,
+        subagentId: aliceRuntimeId,
+        transcriptPath: join(subagentsDir, `agent-${aliceRuntimeId}.jsonl`),
       });
       const teamMeta = adapter.resolveMetadata?.(teammateEntry);
       assert.ok(teamMeta);
@@ -354,24 +370,266 @@ describe('createClaudeSubagentAdapter', () => {
       assert.equal(teamMeta.role, 'researcher');
       assert.equal(teamMeta.model, 'claude-sonnet-4-6');
       assert.equal(teamMeta.teamName, 'alpha');
+      assert.equal(teamMeta.isTeammate, true);
+      assert.equal(teamMeta.workspaceMode, 'worktree');
+      assert.equal(teamMeta.finished, undefined);
 
-      // Bounded 512 KB tail read truncates large noisy files while still parsing trailing entries
-      const bigTranscript = join(subagentsDir, 'agent-big.jsonl');
-      const noiseLine = `${JSON.stringify({ type: 'api-request-blob', blob: 'Z'.repeat(8192) })}\n`;
-      const finalLine = `${JSON.stringify({
-        type: 'assistant',
-        message: {
-          role: 'assistant',
-          content: [{ type: 'text', text: 'Final summary after huge noise.' }],
-        },
-      })}\n`;
-      writeFileSync(bigTranscript, noiseLine.repeat(75) + finalLine, 'utf8');
-      const bigEntry = makeTrackedEntry({ subagentId: 'big', transcriptPath: bigTranscript });
-      const bigRead = adapter.readTranscript(bigEntry, 100);
-      assert.equal(bigRead.truncated, true);
-      assert.equal(bigRead.steps.at(-1)?.text, 'Final summary after huge noise.');
+      // M3: subagents/workflows/agent-<id>.jsonl & .meta.json are discovered automatically
+      const wfId = 'aworkflow-fedcba9876543210';
+      const wfDir = join(subagentsDir, 'workflows');
+      mkdirSync(wfDir, { recursive: true });
+      writeFileSync(
+        join(wfDir, `agent-${wfId}.meta.json`),
+        JSON.stringify({
+          name: 'wf-runner',
+          agentType: 'workflow',
+          worktreeBranch: 'wt/wf-1',
+        }),
+        'utf8',
+      );
+      writeFileSync(
+        join(wfDir, `agent-${wfId}.jsonl`),
+        [
+          JSON.stringify({
+            type: 'user',
+            timestamp: '2026-12-20T08:10:00Z',
+            message: { role: 'user', content: 'Run workflow step' },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            timestamp: '2026-12-20T08:10:01Z',
+            message: {
+              role: 'assistant',
+              model: 'claude-sonnet-4-6',
+              content: [
+                { type: 'tool_use', id: 'tu_wf', name: 'Bash', input: { command: 'npm run lint' } },
+              ],
+            },
+          }),
+        ].join('\n'),
+        'utf8',
+      );
+      const wfEntry = makeTrackedEntry({
+        id: `subagent:molly:${wfId}`,
+        subagentId: wfId,
+        // Derived path before SubagentStop points directly under subagents/ (does not exist!)
+        transcriptPath: join(subagentsDir, `agent-${wfId}.jsonl`),
+      });
+      const wfMeta = adapter.resolveMetadata?.(wfEntry);
+      assert.equal(wfMeta?.name, 'wf-runner');
+      assert.equal(wfMeta?.role, 'workflow');
+      assert.equal(wfMeta?.workspaceMode, 'worktree');
+      const wfAct = adapter.readActivity(wfEntry);
+      assert.equal(wfAct.activity, 'Bash npm');
+      assert.equal(wfAct.model, 'claude-sonnet-4-6');
+      const wfTr = adapter.readTranscript(wfEntry, 20);
+      assert.equal(wfTr.steps.length, 2);
+      assert.equal(wfTr.steps[0]?.label, 'Prompt');
+      assert.equal(wfTr.steps[1]?.text, 'Bash npm');
 
       adapter.pruneCaches?.([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reaps teammates on team config deletion, member removal, or isActive: false while honoring startup grace (R1)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-claude-r1-'));
+    try {
+      const claudeHome = join(dir, 'claude-home');
+      let nowMs = 100_000;
+      const adapter = createClaudeSubagentAdapter({
+        claudeHomeDir: claudeHome,
+        teamStartupGraceMs: 15_000,
+        now: () => nowMs,
+      });
+
+      // 1. Brand-new teammate whose config.json has NOT flushed yet is NOT prematurely reaped during grace
+      const freshEntry = makeTrackedEntry({
+        id: 'subagent:molly:abob-1122334455667788',
+        subagentId: 'abob-1122334455667788',
+        name: 'bob',
+        teamName: 'beta',
+        isTeammate: true,
+        startedAt: nowMs,
+      });
+      assert.notEqual(adapter.resolveMetadata?.(freshEntry)?.finished, true);
+      assert.notEqual(adapter.readActivity(freshEntry).finished, true);
+
+      // Once startup grace expires without config.json ever appearing -> finished: true
+      nowMs += 15_000;
+      assert.equal(adapter.resolveMetadata?.(freshEntry)?.finished, true);
+      assert.equal(adapter.readActivity(freshEntry).finished, true);
+
+      // 2. Observed teammate in teams/gamma/config.json
+      nowMs = 200_000;
+      const gammaDir = join(claudeHome, 'teams', 'gamma');
+      const gammaCfg = join(gammaDir, 'config.json');
+      mkdirSync(gammaDir, { recursive: true });
+      writeFileSync(
+        gammaCfg,
+        JSON.stringify({
+          name: 'gamma',
+          members: [
+            { agentId: 'alice@gamma', name: 'alice', agentType: 'reviewer', isActive: true },
+            { agentId: 'carol@gamma', name: 'carol', agentType: 'tester', isActive: true },
+          ],
+        }),
+        'utf8',
+      );
+
+      const aliceEntry = makeTrackedEntry({
+        id: 'subagent:molly:aalice-0011223344556677',
+        subagentId: 'aalice-0011223344556677',
+        name: 'alice',
+        teamName: 'gamma',
+        isTeammate: true,
+        startedAt: nowMs,
+      });
+      const carolEntry = makeTrackedEntry({
+        id: 'subagent:molly:acarol-8899aabbccddeeff',
+        subagentId: 'acarol-8899aabbccddeeff',
+        name: 'carol',
+        teamName: 'gamma',
+        isTeammate: true,
+        startedAt: nowMs,
+      });
+
+      // First observation: both alive
+      assert.notEqual(adapter.resolveMetadata?.(aliceEntry)?.finished, true);
+      assert.notEqual(adapter.resolveMetadata?.(carolEntry)?.finished, true);
+
+      // 2a. Setting alice isActive: false immediately reports finished: true (even 1 s after start)
+      nowMs += 1_000;
+      writeFileSync(
+        gammaCfg,
+        JSON.stringify({
+          name: 'gamma',
+          members: [
+            { agentId: 'alice@gamma', name: 'alice', agentType: 'reviewer', isActive: false },
+            { agentId: 'carol@gamma', name: 'carol', agentType: 'tester', isActive: true },
+          ],
+        }),
+        'utf8',
+      );
+      const t1 = new Date(Date.now() + 2000);
+      utimesSync(gammaCfg, t1, t1);
+      assert.equal(adapter.resolveMetadata?.(aliceEntry)?.finished, true);
+      assert.equal(adapter.readActivity(aliceEntry).finished, true);
+      assert.notEqual(adapter.resolveMetadata?.(carolEntry)?.finished, true);
+
+      // 2b. Removing alice from members[] still reports finished: true; carol stays alive
+      writeFileSync(
+        gammaCfg,
+        JSON.stringify({
+          name: 'gamma',
+          members: [{ agentId: 'carol@gamma', name: 'carol', agentType: 'tester', isActive: true }],
+        }),
+        'utf8',
+      );
+      const t2 = new Date(Date.now() + 4000);
+      utimesSync(gammaCfg, t2, t2);
+      assert.equal(adapter.resolveMetadata?.(aliceEntry)?.finished, true);
+      assert.notEqual(adapter.resolveMetadata?.(carolEntry)?.finished, true);
+
+      // 2c. Deleting config.json immediately reaps observed carol (no 15 s wait!)
+      rmSync(gammaCfg);
+      assert.equal(adapter.resolveMetadata?.(carolEntry)?.finished, true);
+      assert.equal(adapter.readActivity(carolEntry).finished, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reverse-scans multi-MB transcripts stuffed with 220 KB api-request-blob rows and recovers initial Prompt + recent steps (M1)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-claude-m1-'));
+    try {
+      const subagentsDir = join(dir, 'projects', 'proj', 'sess', 'subagents');
+      mkdirSync(subagentsDir, { recursive: true });
+      const adapter = createClaudeSubagentAdapter({ claudeHomeDir: join(dir, 'claude-home') });
+
+      const promptLine = `${JSON.stringify({
+        type: 'user',
+        timestamp: '2026-12-20T08:00:00Z',
+        message: { role: 'user', content: 'Initial task: audit multi-MB JSONL handling — café ✓' },
+      })}\n`;
+      const noise220Kb = `${JSON.stringify({
+        type: 'api-request-blob',
+        blob: 'Z'.repeat(220 * 1024),
+      })}\n`;
+      // Single >300 KB tool_result spanning two 256 KB reverse-scan chunks + multibyte UTF-8 text
+      const giantToolUse = `${JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-20T08:04:00Z',
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-6',
+          content: [
+            { type: 'tool_use', id: 'tu_big', name: 'Read', input: { file_path: '/repo/big.ts' } },
+          ],
+        },
+      })}\n`;
+      const giantToolResult = `${JSON.stringify({
+        type: 'user',
+        timestamp: '2026-12-20T08:04:01Z',
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'tu_big',
+              content: `START-ümlaut-…-${'A'.repeat(300 * 1024)}-END`,
+            },
+          ],
+        },
+      })}\n`;
+      const finalReply = `${JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-20T08:05:00Z',
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-6',
+          content: [{ type: 'text', text: 'Final summary after multi-MB api-request blobs.' }],
+        },
+      })}\n`;
+
+      // Case 1: ~3 MB file (past old 512 KB cap, under 16 MB cap) + 300 KB row spanning chunks
+      const medPath = join(subagentsDir, 'agent-med.jsonl');
+      writeFileSync(
+        medPath,
+        promptLine + noise220Kb.repeat(12) + giantToolUse + giantToolResult + finalReply,
+        'utf8',
+      );
+      const medEntry = makeTrackedEntry({ subagentId: 'med', transcriptPath: medPath });
+      const medAct = adapter.readActivity(medEntry);
+      assert.equal(medAct.activity, 'Read big.ts');
+      assert.equal(medAct.model, 'claude-sonnet-4-6');
+
+      const medRead = adapter.readTranscript(medEntry, 50);
+      assert.equal(medRead.truncated, false);
+      assert.equal(medRead.steps.length, 4);
+      assert.equal(medRead.steps[0]?.label, 'Prompt');
+      assert.equal(medRead.steps[0]?.text, 'Initial task: audit multi-MB JSONL handling — café ✓');
+      assert.equal(medRead.steps[1]?.label, 'Read');
+      assert.equal(medRead.steps[2]?.label, 'Read');
+      assert.ok(medRead.steps[2]?.text.startsWith('START-ümlaut-…-'));
+      assert.equal(medRead.steps[3]?.text, 'Final summary after multi-MB api-request blobs.');
+
+      // Case 2: >16 MB file (exceeds 16 MB scan cap) still recovers initial Prompt from head + recent steps without duplicates
+      const hugePath = join(subagentsDir, 'agent-huge.jsonl');
+      writeFileSync(
+        hugePath,
+        promptLine + noise220Kb.repeat(76) + giantToolUse + finalReply,
+        'utf8',
+      );
+      const hugeEntry = makeTrackedEntry({ subagentId: 'huge', transcriptPath: hugePath });
+      const hugeRead = adapter.readTranscript(hugeEntry, 50);
+      assert.equal(hugeRead.truncated, true);
+      assert.equal(hugeRead.steps.length, 3);
+      assert.equal(hugeRead.steps[0]?.label, 'Prompt');
+      assert.equal(hugeRead.steps[0]?.text, 'Initial task: audit multi-MB JSONL handling — café ✓');
+      assert.equal(hugeRead.steps[1]?.text, 'Read big.ts');
+      assert.equal(hugeRead.steps[2]?.text, 'Final summary after multi-MB api-request blobs.');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -391,6 +649,7 @@ describe('resources/claude-hook.mjs subagent isolation & routing', () => {
       const promptPreviews: Array<string | undefined> = [];
       const subagentEvents: HookPayload[] = [];
       const parentStops: Array<readonly string[]> = [];
+      const sessionEnds: string[] = [];
 
       const hooks = new HookServer(hooksSock, db, {
         onAgentChanged: () => {
@@ -404,6 +663,9 @@ describe('resources/claude-hook.mjs subagent isolation & routing', () => {
         },
         onParentStop: (_agentId, activeIds) => {
           parentStops.push(activeIds);
+        },
+        onSessionEnd: (agentId) => {
+          sessionEnds.push(agentId);
         },
       });
       await hooks.start();
@@ -478,11 +740,28 @@ describe('resources/claude-hook.mjs subagent isolation & routing', () => {
       );
       assert.equal(rPostFail.stdout, '');
 
+      // M2: TeammateIdle WITHOUT agent_id is silently ignored (never mints synthetic alice@alpha ghost!)
+      const rIdleNoId = await runClaudeHook(
+        'TeammateIdle',
+        {
+          session_id: parentSession,
+          transcript_path: parentTranscript,
+          teammate_name: 'alice',
+          team_name: 'alpha',
+        },
+        hooksSock,
+        molly.id,
+      );
+      assert.equal(rIdleNoId.stdout, '');
+
+      // Real 2.1.334 TeammateIdle carries runtime agent_id (`a<name>-<16hex>`)
+      const aliceRuntimeId = 'aalice-0123456789abcdef';
       const rIdle = await runClaudeHook(
         'TeammateIdle',
         {
           session_id: parentSession,
           transcript_path: parentTranscript,
+          agent_id: aliceRuntimeId,
           teammate_name: 'alice',
           team_name: 'alpha',
         },
@@ -526,8 +805,14 @@ describe('resources/claude-hook.mjs subagent isolation & routing', () => {
       );
       assert.equal(rStopSub.stdout, '');
 
-      // Subagent SessionStart / Notification / UserPromptSubmit / Stop are silently ignored
-      for (const ignoredEv of ['SessionStart', 'Notification', 'UserPromptSubmit', 'Stop']) {
+      // Subagent SessionStart / SessionEnd / Notification / UserPromptSubmit / Stop are silently ignored
+      for (const ignoredEv of [
+        'SessionStart',
+        'SessionEnd',
+        'Notification',
+        'UserPromptSubmit',
+        'Stop',
+      ]) {
         const res = await runClaudeHook(
           ignoredEv,
           {
@@ -557,6 +842,7 @@ describe('resources/claude-hook.mjs subagent isolation & routing', () => {
 
       // Parent is 100% untouched!
       assert.equal(parentChanges, 0);
+      assert.deepEqual(sessionEnds, []);
       assert.equal(db.getAgent(molly.id)?.state, 'idle');
       assert.equal(db.getAgent(molly.id)?.atPrompt, true);
       assert.equal(db.getAgent(molly.id)?.model, 'claude-opus-4-6');
@@ -584,7 +870,7 @@ describe('resources/claude-hook.mjs subagent isolation & routing', () => {
       assert.equal(subagentEvents[3]?.tool, 'Bash');
 
       assert.equal(subagentEvents[4]?.event, 'subagent_activity');
-      assert.equal(subagentEvents[4]?.subagentId, 'alice@alpha');
+      assert.equal(subagentEvents[4]?.subagentId, aliceRuntimeId);
       assert.equal(subagentEvents[4]?.subagentState, 'waiting');
       assert.equal(subagentEvents[4]?.subagentName, 'alice');
       assert.equal(subagentEvents[4]?.subagentTeam, 'alpha');
@@ -592,7 +878,12 @@ describe('resources/claude-hook.mjs subagent isolation & routing', () => {
       assert.equal(subagentEvents[4]?.detail, 'Idle');
       assert.equal(
         subagentEvents[4]?.transcriptPath,
-        join(dirname(parentTranscript), parentSession, 'subagents', 'agent-alice@alpha.jsonl'),
+        join(
+          dirname(parentTranscript),
+          parentSession,
+          'subagents',
+          `agent-${aliceRuntimeId}.jsonl`,
+        ),
       );
 
       assert.equal(subagentEvents[5]?.event, 'subagent_stop');
@@ -653,8 +944,9 @@ describe('resources/claude-hook.mjs subagent isolation & routing', () => {
       );
       assert.deepEqual(promptPreviews, [undefined, undefined, 'Check the build output']);
 
-      // 4. Parent PostToolUse(Agent) emits extra subagent_start/subagent_activity for teammate_spawned & async_launched
+      // 4. Parent PostToolUse(Agent): B1 prefers agent_id/agentId over teammate_id, M5 reads agent_type (snake_case)
       subagentEvents.length = 0;
+      const bobRuntimeId = 'abob-1122334455667788';
       await runClaudeHook(
         'PostToolUse',
         {
@@ -663,13 +955,16 @@ describe('resources/claude-hook.mjs subagent isolation & routing', () => {
           tool_name: 'Agent',
           tool_input: {
             description: 'Research teammates',
-            subagent_type: 'researcher',
+            subagent_type: 'fallback-role',
             isolation: 'worktree',
             model: 'sonnet',
           },
           tool_response: {
             status: 'teammate_spawned',
+            agent_id: bobRuntimeId,
+            agentId: bobRuntimeId,
             teammate_id: 'bob@alpha',
+            agent_type: 'researcher',
             name: 'bob',
             team_name: 'alpha',
             resolvedModel: 'claude-sonnet-4-6',
@@ -681,12 +976,35 @@ describe('resources/claude-hook.mjs subagent isolation & routing', () => {
       assert.equal(hooks.getActivity(molly.id), 'working…');
       assert.equal(subagentEvents.length, 1);
       assert.equal(subagentEvents[0]?.event, 'subagent_start');
-      assert.equal(subagentEvents[0]?.subagentId, 'bob@alpha');
+      assert.equal(subagentEvents[0]?.subagentId, bobRuntimeId);
       assert.equal(subagentEvents[0]?.subagentName, 'bob');
       assert.equal(subagentEvents[0]?.subagentTeam, 'alpha');
       assert.equal(subagentEvents[0]?.subagentRole, 'researcher');
       assert.equal(subagentEvents[0]?.model, 'claude-sonnet-4-6');
       assert.equal(subagentEvents[0]?.subagentWorkspaceMode, 'worktree');
+
+      // Split-pane fallback: teammate_id is used only when neither agent_id nor agentId is present
+      subagentEvents.length = 0;
+      await runClaudeHook(
+        'PostToolUse',
+        {
+          session_id: parentSession,
+          transcript_path: parentTranscript,
+          tool_name: 'Agent',
+          tool_input: { subagent_type: 'reviewer' },
+          tool_response: {
+            status: 'teammate_spawned',
+            teammate_id: 'split@alpha',
+            name: 'split',
+          },
+        },
+        hooksSock,
+        molly.id,
+      );
+      assert.equal(subagentEvents.length, 1);
+      assert.equal(subagentEvents[0]?.subagentId, 'split@alpha');
+      assert.equal(subagentEvents[0]?.subagentTeam, 'alpha');
+      assert.equal(subagentEvents[0]?.subagentRole, 'reviewer');
 
       subagentEvents.length = 0;
       await runClaudeHook(
@@ -747,6 +1065,17 @@ describe('resources/claude-hook.mjs subagent isolation & routing', () => {
         molly.id,
       );
       assert.deepEqual(parentStops, [['bg1234567890']]);
+      assert.equal(db.getAgent(molly.id)?.state, 'idle');
+
+      // 6. Parent SessionEnd emits session_end and triggers onSessionEnd without altering agent state
+      const rSessionEnd = await runClaudeHook(
+        'SessionEnd',
+        { session_id: parentSession },
+        hooksSock,
+        molly.id,
+      );
+      assert.equal(rSessionEnd.stdout, '');
+      assert.deepEqual(sessionEnds, [molly.id]);
       assert.equal(db.getAgent(molly.id)?.state, 'idle');
 
       await hooks.stop();
@@ -860,7 +1189,8 @@ describe('Claude subagents & teammates end-to-end through HubServer', () => {
         'utf8',
       );
 
-      // 1. Spawn background subagent + teammate
+      // 1. Spawn background subagent + in-process teammate (B1: same resumable agent_id across PostToolUse + SubagentStart + PreToolUse + TeammateIdle -> ZERO duplicate drone!)
+      const aliceRuntimeId = 'aalice-0123456789abcdef';
       await runClaudeHook(
         'SubagentStart',
         {
@@ -878,10 +1208,13 @@ describe('Claude subagents & teammates end-to-end through HubServer', () => {
           session_id: parentSession,
           transcript_path: parentTranscript,
           tool_name: 'Agent',
-          tool_input: { isolation: 'worktree', subagent_type: 'reviewer' },
+          tool_input: { isolation: 'worktree', subagent_type: 'fallback' },
           tool_response: {
             status: 'teammate_spawned',
-            teammate_id: 'alice@alpha',
+            agent_id: aliceRuntimeId,
+            agentId: aliceRuntimeId,
+            teammate_id: 'Alice@alpha',
+            agent_type: 'reviewer',
             name: 'Alice',
             team_name: 'alpha',
             resolvedModel: 'claude-sonnet-4-6',
@@ -890,15 +1223,27 @@ describe('Claude subagents & teammates end-to-end through HubServer', () => {
         hooksSock,
         molly.id,
       );
+      await runClaudeHook(
+        'SubagentStart',
+        {
+          session_id: parentSession,
+          transcript_path: parentTranscript,
+          agent_id: aliceRuntimeId,
+          agent_type: 'reviewer',
+        },
+        hooksSock,
+        molly.id,
+      );
 
       let snap = await client.call<HubSnapshot>('snapshot');
       assert.equal(snap.agents.length, 1); // zero virtual agent rows!
-      assert.equal(snap.swarmWorkers?.length, 2);
+      assert.equal(snap.swarmWorkers?.length, 2); // B1: NO duplicate Alice@alpha ghost!
 
       const bgWorker = snap.swarmWorkers?.find((w) => w.conversationId === bgId);
-      const teamWorker = snap.swarmWorkers?.find((w) => w.conversationId === 'alice@alpha');
+      const teamWorker = snap.swarmWorkers?.find((w) => w.conversationId === aliceRuntimeId);
       assert.ok(bgWorker);
       assert.ok(teamWorker);
+      const aliceDroneIndex = teamWorker.droneIndex;
       assert.equal(bgWorker.name, 'Check Claude hooks');
       assert.equal(bgWorker.model, 'claude-haiku-5-5');
       assert.equal(bgWorker.activity, 'Handing back');
@@ -919,13 +1264,33 @@ describe('Claude subagents & teammates end-to-end through HubServer', () => {
       assert.equal(bgDetail.steps[1]?.label, 'Handback');
       assert.equal(bgDetail.steps[1]?.text, 'Hooks look clean.');
 
-      // 2. Teammate parks via TeammateIdle -> state 'waiting', phase 'IDLE', activity 'Idle', team title
+      // 2. B2: Per-turn SubagentStop on Alice parks her in place (waiting / IDLE, same droneIndex),
+      //    and subsequent TeammateIdle keeps the exact same drone!
+      await runClaudeHook(
+        'SubagentStop',
+        {
+          session_id: parentSession,
+          transcript_path: parentTranscript,
+          agent_id: aliceRuntimeId,
+        },
+        hooksSock,
+        molly.id,
+      );
+      snap = await client.call<HubSnapshot>('snapshot');
+      let parkedAlice = snap.swarmWorkers?.find((w) => w.conversationId === aliceRuntimeId);
+      assert.ok(parkedAlice);
+      assert.equal(parkedAlice.droneIndex, aliceDroneIndex);
+      assert.equal(parkedAlice.name, 'Alice');
+      assert.equal(parkedAlice.state, 'waiting');
+      assert.equal(parkedAlice.phase, 'IDLE');
+      assert.equal(parkedAlice.activity, 'Idle');
+
       await runClaudeHook(
         'TeammateIdle',
         {
           session_id: parentSession,
           transcript_path: parentTranscript,
-          agent_id: 'alice@alpha',
+          agent_id: aliceRuntimeId,
           teammate_name: 'Alice',
           team_name: 'alpha',
         },
@@ -933,7 +1298,9 @@ describe('Claude subagents & teammates end-to-end through HubServer', () => {
         molly.id,
       );
       snap = await client.call<HubSnapshot>('snapshot');
-      const parkedAlice = snap.swarmWorkers?.find((w) => w.conversationId === 'alice@alpha');
+      assert.equal(snap.swarmWorkers?.length, 2);
+      parkedAlice = snap.swarmWorkers?.find((w) => w.conversationId === aliceRuntimeId);
+      assert.equal(parkedAlice?.droneIndex, aliceDroneIndex);
       assert.equal(parkedAlice?.state, 'waiting');
       assert.equal(parkedAlice?.phase, 'IDLE');
       assert.equal(parkedAlice?.activity, 'Idle');
@@ -943,21 +1310,77 @@ describe('Claude subagents & teammates end-to-end through HubServer', () => {
       });
       assert.equal(aliceDetail?.swarmTitle, 'Team alpha');
 
-      // 3. Parent Stop with bgId active keeps bgId AND parked Alice
+      // 3. R2: Busy implicit-team teammate (no PostToolUse/TeammateIdle yet, only SubagentStart + .meta.json)
+      //    survives parent Stop even with parentStopGraceMs === 0 and suppresses `Team session-*` title (M4)!
+      const implicitId = 'aphilosophy-b1-final-ce069f63f69ad805';
+      const implicitTeamDir = join(claudeHome, 'teams', 'session-34b17d01');
+      mkdirSync(implicitTeamDir, { recursive: true });
+      writeFileSync(
+        join(implicitTeamDir, 'config.json'),
+        JSON.stringify({
+          name: 'session-34b17d01',
+          members: [
+            {
+              agentId: 'philosophy-b1-final@session-34b17d01',
+              name: 'philosophy-b1-final',
+              agentType: 'Explore',
+            },
+          ],
+        }),
+        'utf8',
+      );
+      writeFileSync(
+        join(subagentsDir, `agent-${implicitId}.meta.json`),
+        JSON.stringify({
+          name: 'philosophy-b1-final',
+          description: 'Long prompt description that should not become the nameplate',
+          teamName: 'session-34b17d01',
+          taskKind: 'in_process_teammate',
+          agentType: 'Explore',
+          worktreePath: '/tmp/wt-phil',
+          spawnedWithWorktree: true,
+        }),
+        'utf8',
+      );
+      await runClaudeHook(
+        'SubagentStart',
+        {
+          session_id: parentSession,
+          transcript_path: parentTranscript,
+          agent_id: implicitId,
+          agent_type: 'Explore',
+        },
+        hooksSock,
+        molly.id,
+      );
+
+      // Parent Stop with bgId active keeps bgId, parked Alice, AND busy implicit teammate
       await runClaudeHook(
         'Stop',
         {
           session_id: parentSession,
           last_assistant_message: 'Waiting for background explore.',
-          background_tasks: [{ id: bgId, type: 'subagent', status: 'running' }],
+          background_tasks: [
+            { id: bgId, type: 'subagent', status: 'running' },
+            { id: 'rand-task-99', type: 'teammate', status: 'running' },
+          ],
         },
         hooksSock,
         molly.id,
       );
       snap = await client.call<HubSnapshot>('snapshot');
-      assert.equal(snap.swarmWorkers?.length, 2);
+      assert.equal(snap.swarmWorkers?.length, 3);
+      const implicitWorker = snap.swarmWorkers?.find((w) => w.conversationId === implicitId);
+      assert.ok(implicitWorker);
+      assert.equal(implicitWorker.name, 'philosophy-b1-final');
+      assert.equal(implicitWorker.workspaceMode, 'worktree');
+      const implicitDetail = await client.call<SwarmWorkerDetail | null>('swarm.detail', {
+        workerId: implicitWorker.id,
+      });
+      assert.equal(implicitDetail?.swarmTitle, '');
 
-      // 4. Mark bgMeta finished: true and fire parent Stop with empty background_tasks -> reaps bgId, preserves parked Alice!
+      // 4. Mark bgMeta finished: true and fire parent Stop with empty background_tasks -> reaps bgId,
+      //    preserves BOTH parked Alice and busy implicit teammate!
       writeFileSync(
         bgMeta,
         JSON.stringify({
@@ -981,9 +1404,19 @@ describe('Claude subagents & teammates end-to-end through HubServer', () => {
         molly.id,
       );
       snap = await client.call<HubSnapshot>('snapshot');
-      assert.equal(snap.swarmWorkers?.length, 1);
-      assert.equal(snap.swarmWorkers?.[0]?.conversationId, 'alice@alpha');
-      assert.equal(snap.agents[0]?.backgroundActive, false);
+      assert.equal(snap.swarmWorkers?.length, 2);
+      assert.equal(
+        snap.swarmWorkers?.some((w) => w.conversationId === bgId),
+        false,
+      );
+      assert.equal(
+        snap.swarmWorkers?.some((w) => w.conversationId === aliceRuntimeId),
+        true,
+      );
+      assert.equal(
+        snap.swarmWorkers?.some((w) => w.conversationId === implicitId),
+        true,
+      );
 
       // 5. Teammate wakes via PreToolUse -> flips back to working / RUNNING
       await runClaudeHook(
@@ -991,7 +1424,7 @@ describe('Claude subagents & teammates end-to-end through HubServer', () => {
         {
           session_id: parentSession,
           transcript_path: parentTranscript,
-          agent_id: 'alice@alpha',
+          agent_id: aliceRuntimeId,
           tool_name: 'Read',
           tool_input: { file_path: '/repo/src/hub/hooks.ts' },
         },
@@ -999,19 +1432,111 @@ describe('Claude subagents & teammates end-to-end through HubServer', () => {
         molly.id,
       );
       snap = await client.call<HubSnapshot>('snapshot');
-      const awakeAlice = snap.swarmWorkers?.[0];
+      const awakeAlice = snap.swarmWorkers?.find((w) => w.conversationId === aliceRuntimeId);
       assert.equal(awakeAlice?.state, 'working');
       assert.equal(awakeAlice?.phase, 'RUNNING');
       assert.equal(awakeAlice?.activity, 'Read hooks.ts');
 
-      // 6. SubagentStop removes Alice cleanly
+      // 6. StopFailure hard-deletes implicit teammate immediately (B2)
+      await runClaudeHook(
+        'StopFailure',
+        {
+          session_id: parentSession,
+          transcript_path: parentTranscript,
+          agent_id: implicitId,
+          error: 'rate_limit',
+        },
+        hooksSock,
+        molly.id,
+      );
+      snap = await client.call<HubSnapshot>('snapshot');
+      assert.deepEqual(
+        snap.swarmWorkers?.map((w) => w.conversationId),
+        [aliceRuntimeId],
+      );
+
+      // 7. R1: Re-park Alice, delete teams/alpha/config.json, then Stop reaps parked Alice immediately!
       await runClaudeHook(
         'SubagentStop',
         {
           session_id: parentSession,
           transcript_path: parentTranscript,
-          agent_id: 'alice@alpha',
+          agent_id: aliceRuntimeId,
         },
+        hooksSock,
+        molly.id,
+      );
+      rmSync(join(claudeHome, 'teams', 'alpha', 'config.json'));
+      await runClaudeHook(
+        'Stop',
+        {
+          session_id: parentSession,
+          last_assistant_message: 'Team shut down.',
+          background_tasks: [],
+        },
+        hooksSock,
+        molly.id,
+      );
+      snap = await client.call<HubSnapshot>('snapshot');
+      assert.deepEqual(snap.swarmWorkers, []);
+
+      // 8. R1: SessionEnd and SessionStart(source: 'clear') immediately clear parked teammates
+      await runClaudeHook(
+        'SubagentStart',
+        {
+          session_id: parentSession,
+          transcript_path: parentTranscript,
+          agent_id: implicitId,
+          agent_type: 'Explore',
+        },
+        hooksSock,
+        molly.id,
+      );
+      await runClaudeHook(
+        'SubagentStop',
+        {
+          session_id: parentSession,
+          transcript_path: parentTranscript,
+          agent_id: implicitId,
+        },
+        hooksSock,
+        molly.id,
+      );
+      snap = await client.call<HubSnapshot>('snapshot');
+      assert.equal(snap.swarmWorkers?.length, 1);
+
+      await runClaudeHook('SessionEnd', { session_id: parentSession }, hooksSock, molly.id);
+      snap = await client.call<HubSnapshot>('snapshot');
+      assert.deepEqual(snap.swarmWorkers, []);
+
+      // Spawn and park again, then /clear (`SessionStart` with `source: 'clear'`) clears it immediately
+      await runClaudeHook(
+        'SubagentStart',
+        {
+          session_id: parentSession,
+          transcript_path: parentTranscript,
+          agent_id: implicitId,
+          agent_type: 'Explore',
+        },
+        hooksSock,
+        molly.id,
+      );
+      await runClaudeHook(
+        'SubagentStop',
+        {
+          session_id: parentSession,
+          transcript_path: parentTranscript,
+          agent_id: implicitId,
+        },
+        hooksSock,
+        molly.id,
+      );
+      snap = await client.call<HubSnapshot>('snapshot');
+      assert.equal(snap.swarmWorkers?.length, 1);
+
+      await runClaudeHook(
+        'SessionStart',
+        { session_id: parentSession, source: 'clear' },
         hooksSock,
         molly.id,
       );

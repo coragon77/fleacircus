@@ -99,6 +99,7 @@ export function buildClaudeSettingsJson(
   return {
     hooks: {
       SessionStart: entry('SessionStart'),
+      SessionEnd: entry('SessionEnd'),
       UserPromptSubmit: entry('UserPromptSubmit'),
       PreToolUse: toolEntry('PreToolUse'),
       PostToolUse: toolEntry('PostToolUse'),

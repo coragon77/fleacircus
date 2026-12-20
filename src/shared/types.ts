@@ -117,6 +117,7 @@ export interface PtyInfo {
 
 export type HookEventKind =
   | 'session_start'
+  | 'session_end'
   | 'prompt_submit'
   | 'tool_start'
   | 'tool_end'

@@ -246,6 +246,9 @@ export class HubServer {
       onParentStop: (agentId, activeSubagentIds) => {
         this.subagentTracker.reconcileParentStop(agentId, activeSubagentIds);
       },
+      onSessionEnd: (agentId) => {
+        this.subagentTracker.removeParent(agentId);
+      },
     });
 
     this.ptyd = new PtydClient(
