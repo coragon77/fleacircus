@@ -163,4 +163,25 @@ describe('allocateSwarmSeats', () => {
     assert.equal(alloc.seatByWorkerId.get('w-3'), DEFAULT_SEAT_ORDER[1]);
     assert.equal(new Set(alloc.seatByWorkerId.values()).size, 3);
   });
+
+  it('seats subagent drones alongside swarm workers while preserving real-agent desk priority', () => {
+    const agents = [makeAgent({ id: 'parent', seat: 8 }), makeAgent({ id: 'real', seat: 11 })];
+    const workers = [
+      makeWorker({ id: 'sw-1', kind: 'swarm', parentAgentId: 'parent', name: 'Atlas' }),
+      makeWorker({
+        id: 'sub-1',
+        kind: 'subagent',
+        parentAgentId: 'parent',
+        name: 'Scout',
+        hasBoard: false,
+        workspaceMode: null,
+        wakeMode: '',
+      }),
+    ];
+
+    const alloc = allocateSwarmSeats(agents, workers);
+    assert.equal(alloc.seatByWorkerId.get('sw-1'), 7);
+    assert.equal(alloc.seatByWorkerId.get('sub-1'), 10);
+    assert.equal(alloc.overflowWorkerIds.size, 0);
+  });
 });

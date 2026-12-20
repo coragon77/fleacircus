@@ -470,4 +470,27 @@ describe('Cockpit renderer store invariants', () => {
     assert.equal(resolveVisibleSwarmParentId('roki', 'missing-worker', workers), null);
     assert.equal(resolveVisibleSwarmParentId(null, 'missing-worker', workers), null);
   });
+
+  it('resolves visible strip parent across mixed swarm and subagent workers', () => {
+    const subWorker = makeSwarmWorker({
+      id: 'sub-1',
+      kind: 'subagent',
+      parentAgentId: 'pam',
+      name: 'Scout',
+      hasBoard: false,
+      workspaceMode: null,
+      wakeMode: '',
+    });
+    const swarmWorker = makeSwarmWorker({
+      id: 'sw-1',
+      kind: 'swarm',
+      parentAgentId: 'dwight',
+      name: 'Atlas',
+    });
+    const workers = [subWorker, swarmWorker];
+
+    assert.equal(resolveVisibleSwarmParentId('pam', null, workers), 'pam');
+    assert.equal(resolveVisibleSwarmParentId('dwight', 'sub-1', workers), 'pam');
+    assert.equal(resolveVisibleSwarmParentId('jim', null, workers), null);
+  });
 });

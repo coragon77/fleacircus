@@ -8,6 +8,12 @@ import type {
   SwarmWorkerDetail,
   SwarmWorkerRecord,
 } from '../../../shared/types.js';
+import {
+  type ViewerTab,
+  getDroneViewerMeta,
+  getSiblingsAriaLabel,
+  resolveEffectiveViewerTab,
+} from './droneLabels.js';
 
 const POLL_INTERVAL_MS = 1500;
 const COPY_FEEDBACK_MS = 1600;
@@ -24,8 +30,6 @@ export interface SwarmViewerPanelProps {
   onJumpToParent: (parentAgentId: string) => void;
   onClose: () => void;
 }
-
-type ViewerTab = 'transcript' | 'board';
 
 function resolveDroneIcon(manifest: FloorManifest | null, droneIndex: number): string | undefined {
   const entry =
@@ -86,7 +90,8 @@ export function SwarmViewerPanel(props: SwarmViewerPanelProps) {
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const parentName = parentAgent?.name ?? worker.parentAgentId;
-  const effectiveTab: ViewerTab = activeTab === 'board' && worker.hasBoard ? 'board' : 'transcript';
+  const effectiveTab: ViewerTab = resolveEffectiveViewerTab(activeTab, worker.hasBoard);
+  const viewerMeta = getDroneViewerMeta(worker, parentName, deskLabel);
 
   useEffect(() => {
     return () => {
@@ -126,7 +131,7 @@ export function SwarmViewerPanel(props: SwarmViewerPanelProps) {
         const res = await api.getSwarmWorkerDetail(worker.id);
         if (cancelled) return;
         setDetail(res);
-        setError(res === null ? 'Swarm worker detail is currently unavailable.' : null);
+        setError(res === null ? viewerMeta.unavailableError : null);
       } catch (ex) {
         if (cancelled) return;
         setError(ex instanceof Error ? ex.message : String(ex));
@@ -145,11 +150,12 @@ export function SwarmViewerPanel(props: SwarmViewerPanelProps) {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [api, worker.id]);
+  }, [api, worker.id, viewerMeta.unavailableError]);
 
   const handleCopyResume = useCallback(async () => {
+    if (!viewerMeta.resumeCommand) return;
     try {
-      await api.writeClipboard(`agy --resume ${worker.conversationId}`);
+      await api.writeClipboard(viewerMeta.resumeCommand);
       const targetId = worker.id;
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       setCopiedWorkerId(targetId);
@@ -160,7 +166,7 @@ export function SwarmViewerPanel(props: SwarmViewerPanelProps) {
     } catch (ex) {
       setError(ex instanceof Error ? ex.message : String(ex));
     }
-  }, [api, worker.conversationId, worker.id]);
+  }, [api, viewerMeta.resumeCommand, worker.id]);
 
   const droneIcon = resolveDroneIcon(manifest, worker.droneIndex);
   const steps = detail?.steps ?? [];
@@ -182,29 +188,28 @@ export function SwarmViewerPanel(props: SwarmViewerPanelProps) {
     });
   }, [siblings]);
 
+  const siblingsAriaLabel = useMemo(() => getSiblingsAriaLabel(sortedSiblings), [sortedSiblings]);
+
   return (
-    <section
-      className="swarm-viewer-panel"
-      aria-label={`Read-only swarm worker viewer for ${worker.name}`}
-    >
+    <section className="swarm-viewer-panel" aria-label={viewerMeta.panelAriaLabel}>
       <div className="swarm-ro-ribbon">
         <div className="swarm-ro-ribbon-text">
           <span className="swarm-ro-glyph" aria-hidden="true">
             ◇
           </span>
-          <span>
-            SWARM WORKER · READ-ONLY · NO PTY · Managed by {parentName} ({worker.engine} swarm)
-          </span>
+          <span>{viewerMeta.ribbonText}</span>
         </div>
         <div className="swarm-ro-actions">
-          <button
-            type="button"
-            className={`swarm-ribbon-btn${copiedResume ? ' is-copied' : ''}`}
-            onClick={() => void handleCopyResume()}
-            title={`Copy: agy --resume ${worker.conversationId}`}
-          >
-            {copiedResume ? 'Copied!' : 'Copy agy --resume'}
-          </button>
+          {viewerMeta.canCopyAgyResume && viewerMeta.resumeCommand && (
+            <button
+              type="button"
+              className={`swarm-ribbon-btn${copiedResume ? ' is-copied' : ''}`}
+              onClick={() => void handleCopyResume()}
+              title={`Copy: ${viewerMeta.resumeCommand}`}
+            >
+              {copiedResume ? 'Copied!' : 'Copy agy --resume'}
+            </button>
+          )}
           <button
             type="button"
             className="swarm-ribbon-btn is-jump"
@@ -216,7 +221,7 @@ export function SwarmViewerPanel(props: SwarmViewerPanelProps) {
             type="button"
             className="swarm-ribbon-btn is-close"
             onClick={onClose}
-            aria-label="Close swarm worker viewer"
+            aria-label={viewerMeta.closeAriaLabel}
           >
             Esc · Close
           </button>
@@ -238,17 +243,14 @@ export function SwarmViewerPanel(props: SwarmViewerPanelProps) {
           <div className="swarm-viewer-meta">
             <div className="swarm-viewer-title-line">
               <h2 className="swarm-viewer-name">{worker.name}</h2>
-              <span className="swarm-badge is-kind">SWARM</span>
+              <span className="swarm-badge is-kind">{viewerMeta.kindBadge}</span>
               <span className="swarm-badge is-model">{worker.model ?? 'default'}</span>
               <span className={`swarm-badge is-phase is-${worker.state}`}>
-                {worker.phase} · wake:{worker.wakeMode}
+                {viewerMeta.phaseBadge}
               </span>
             </div>
             <div className="swarm-viewer-sub-line">
-              <span>
-                {deskLabel} · workspace: {worker.workspaceMode ?? 'inherit'} · conv{' '}
-                {worker.conversationId.slice(0, 8)}…
-              </span>
+              <span>{viewerMeta.subLineText}</span>
               {detail?.swarmTitle && (
                 <>
                   <span className="swarm-sub-sep" aria-hidden="true">
@@ -262,7 +264,7 @@ export function SwarmViewerPanel(props: SwarmViewerPanelProps) {
         </div>
 
         {sortedSiblings.length > 1 && (
-          <div className="swarm-siblings" aria-label="Sibling swarm workers">
+          <div className="swarm-siblings" aria-label={siblingsAriaLabel}>
             {sortedSiblings.map((sib) => {
               const sibIcon = resolveDroneIcon(manifest, sib.droneIndex);
               const isCurrent = sib.id === worker.id;
@@ -290,7 +292,7 @@ export function SwarmViewerPanel(props: SwarmViewerPanelProps) {
         )}
       </header>
 
-      <div className="swarm-viewer-tabs" role="tablist" aria-label="Swarm worker views">
+      <div className="swarm-viewer-tabs" role="tablist" aria-label={viewerMeta.tabsAriaLabel}>
         <button
           type="button"
           role="tab"
@@ -331,7 +333,7 @@ export function SwarmViewerPanel(props: SwarmViewerPanelProps) {
 
       <div className="swarm-viewer-body">
         {loading && !detail ? (
-          <div className="swarm-viewer-empty">Loading swarm worker transcript…</div>
+          <div className="swarm-viewer-empty">{viewerMeta.loadingLabel}</div>
         ) : effectiveTab === 'transcript' ? (
           steps.length === 0 ? (
             <div className="swarm-viewer-empty">

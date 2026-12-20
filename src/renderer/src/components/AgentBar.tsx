@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom';
 import type { FloorManifest } from '../../../shared/ipc.js';
 import type { AgentRecord, SwarmWorkerRecord } from '../../../shared/types.js';
 import { resolveVisibleSwarmParentId } from '../state/store.js';
+import { formatDroneChipBadge, formatDroneStripHeader } from './droneLabels.js';
 
 export type AgentBarStatus = 'waiting' | 'working' | 'background' | 'idle';
 
@@ -537,13 +538,13 @@ export function AgentBar(props: AgentBarProps) {
                         </span>
                       )}
                       {(() => {
-                        const swarmCount = swarmByParent.get(agent.id)?.length ?? 0;
-                        if (swarmCount === 0) return null;
+                        const agentWorkers = swarmByParent.get(agent.id) ?? [];
                         const overflow = overflowByParent?.[agent.id] ?? 0;
-                        const swarmTitle = `${swarmCount} swarm worker${swarmCount === 1 ? '' : 's'}${overflow > 0 ? ` (+${overflow} unseated)` : ''}`;
+                        const badge = formatDroneChipBadge(agentWorkers, overflow);
+                        if (!badge) return null;
                         return (
-                          <span className="agent-chip-swarm-count" title={swarmTitle}>
-                            {swarmCount} swarm
+                          <span className="agent-chip-swarm-count" title={badge.title}>
+                            {badge.label}
                           </span>
                         );
                       })()}
@@ -581,25 +582,23 @@ export function AgentBar(props: AgentBarProps) {
             const parentAgent = agentsById.get(parentId);
             const parentName = parentAgent?.name ?? parentId;
             const overflow = overflowByParent?.[parentId] ?? 0;
+            const stripHeader = formatDroneStripHeader(parentName, workers, overflow);
+            if (!stripHeader) return null;
             const isCollapsed = collapsedSwarms.has(parentId);
             return (
-              <div key={parentId} className="swarm-strip" aria-label={`${parentName}'s swarm`}>
+              <div key={parentId} className="swarm-strip" aria-label={stripHeader.ariaLabel}>
                 <div className="swarm-strip-header">
                   <span className="swarm-strip-label">
                     <span className="swarm-strip-glyph" aria-hidden="true">
                       ◇
                     </span>
-                    <span>
-                      {parentName}&apos;s swarm · {workers.length} worker
-                      {workers.length === 1 ? '' : 's'} · read-only
-                      {overflow > 0 ? ` · +${overflow} overflow` : ''}
-                    </span>
+                    <span>{stripHeader.headerLabel}</span>
                   </span>
                   <button
                     type="button"
                     className="swarm-strip-toggle"
                     aria-expanded={!isCollapsed}
-                    aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} ${parentName}'s swarm`}
+                    aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} ${stripHeader.ariaLabel}`}
                     onClick={() => toggleSwarmCollapsed(parentId)}
                   >
                     {isCollapsed ? 'Show ▸' : 'Hide ▾'}
@@ -613,7 +612,7 @@ export function AgentBar(props: AgentBarProps) {
                       const flightTag = w.state === 'working' ? 'hover' : 'landed';
                       const pillTitle = [
                         `${w.name} (${w.role})`,
-                        `${w.phase} · ${flightTag}`,
+                        `${w.kind} · ${w.phase} · ${flightTag}`,
                         w.activity ?? undefined,
                       ]
                         .filter(Boolean)

@@ -13,6 +13,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import type { DroneSpec, FloorDeskSpec, FloorManifest } from '../../../shared/ipc.js';
 import type { AgentRecord, SwarmWorkerRecord } from '../../../shared/types.js';
+import { getDronePlateTag } from '../components/droneLabels.js';
 import { TOKENS } from '../design/tokens.js';
 import '../design/bubbles.css';
 import type { MailVisualEvent, ShiftMode } from '../state/store.js';
@@ -1570,7 +1571,7 @@ export function OfficeFloor(props: OfficeFloorProps) {
                 {parentBust && <img className="plate-lead-bust px" src={parentBust} alt="" />}
                 <span className={`plate-pip ${pipClass}`} />
                 <span>{w.name}</span>
-                <span className="plate-swarm-tag">SWARM</span>
+                <span className="plate-swarm-tag">{getDronePlateTag(w.kind)}</span>
               </button>
             );
           })}
