@@ -528,6 +528,16 @@ describe('createClaudeSubagentAdapter', () => {
       assert.notEqual(adapter.resolveMetadata?.(carolEntry)?.finished, true);
       assert.equal(adapter.readActivity(carolEntry).state, undefined);
 
+      // Stale config isActive: false older than lastHookAt must not override a newer working hook
+      const aliceResumedEntry = makeTrackedEntry({
+        ...aliceEntry,
+        lastHookAt: t1.getTime() + 5_000,
+      });
+      assert.equal(adapter.readActivity(aliceResumedEntry).state, undefined);
+      const t1Fresh = new Date(t1.getTime() + 10_000);
+      utimesSync(gammaCfg, t1Fresh, t1Fresh);
+      assert.equal(adapter.readActivity(aliceResumedEntry).state, 'waiting');
+
       // Tracker integration: isActive: false parks teammate in waiting/IDLE instead of deleting
       const tracker = new SubagentTracker({
         adapters: [adapter],

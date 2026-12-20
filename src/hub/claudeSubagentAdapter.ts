@@ -63,7 +63,7 @@ interface ReadMetaResult {
 }
 
 type TeamConfigReadResult =
-  | { status: 'ok'; config: ParsedTeamConfig }
+  | { status: 'ok'; config: ParsedTeamConfig; mtimeMs: number }
   | { status: 'missing' }
   | { status: 'unreadable'; lastGood: ParsedTeamConfig | null };
 
@@ -860,7 +860,7 @@ export function createClaudeSubagentAdapter(
             name: asNonEmptyString(rec.name),
             members,
           };
-          const result: TeamConfigReadResult = { status: 'ok', config };
+          const result: TeamConfigReadResult = { status: 'ok', config, mtimeMs: stat.mtimeMs };
           teamCache.set(configPath, { key, result, lastGood: config });
           return result;
         }
@@ -959,7 +959,7 @@ export function createClaudeSubagentAdapter(
       if (teamResult.status === 'ok') {
         if (matchedMember) {
           observedTeamEntries.add(entry.id);
-          if (matchedMember.isActive === false) {
+          if (matchedMember.isActive === false && teamResult.mtimeMs >= entry.lastHookAt) {
             teamState = 'waiting';
           }
         } else {
