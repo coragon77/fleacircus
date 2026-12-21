@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { computeEnvelopeFrame, easeInOutQuad } from '../src/renderer/src/scene/envelopeMotion.js';
-import { FloorSimulation, resolveActorSkinIndex } from '../src/renderer/src/scene/floorSim.js';
+import {
+  computeEnvelopeFrame,
+  computeHubPacketFrame,
+  easeInOutQuad,
+  easeOutQuad,
+} from '../src/renderer/src/scene/envelopeMotion.js';
+import {
+  FloorSimulation,
+  HUB_PACKET_COLOR,
+  resolveActorSkinIndex,
+} from '../src/renderer/src/scene/floorSim.js';
 import type { FloorManifest } from '../src/shared/ipc.js';
 import type { AgentRecord } from '../src/shared/types.js';
 
@@ -641,5 +650,93 @@ describe('FloorSimulation (C3 pathfinding & animations + C4 autonomous idle caf�
     assert.equal(resolveActorSkinIndex(departing, emptySkinMap), 5);
     // If respawned with a different skin while departing, the live skinMap wins immediately
     assert.equal(resolveActorSkinIndex(departing, new Map([['bruce', 12]]), 5), 12);
+  });
+
+  it('launches hub notices as sky signal packets from the Hub server rack and skips unknown/exited non-human participants', () => {
+    const manifest = makeMiniManifest();
+    manifest.props.serverRacks = [
+      { src: 's0.png', x: 100, y: 20, frameW: 16, frameH: 48, frames: 5, durationMs: 620 },
+      { src: 's1.png', x: 120, y: 20, frameW: 16, frameH: 48, frames: 7, durationMs: 430 },
+      { src: 's2.png', x: 140, y: 20, frameW: 16, frameH: 48, frames: 3, durationMs: 500 },
+    ];
+    const sim = new FloorSimulation(manifest);
+    const now = 5_000;
+    const molly = makeAgent({ id: 'molly', name: 'Molly', seat: 0, state: 'idle' });
+    sim.syncAgents([molly], now);
+
+    // Hub notice spawns a skyPlate hub_packet anchored at Hub rack LED panel center (140+8=148, 20+30=50)
+    sim.onMailSent({ fromId: 'hub', toId: 'molly', kind: 'mail' });
+    assert.equal(sim.envelopes.length, 1);
+    const pkt = sim.envelopes[0];
+    assert.ok(pkt);
+    assert.equal(pkt.variant, 'hub_packet');
+    assert.equal(pkt.color, HUB_PACKET_COLOR);
+    assert.equal(pkt.startX, 148);
+    assert.equal(pkt.startY, 50);
+    assert.equal(pkt.endX, 24);
+    assert.equal(pkt.endY, 24);
+    // Distance = hypot(124, 26) ≈ 126.7 -> 126.7 / 220 * 1000 ≈ 576 ms (inside 450..1300 ms)
+    assert.equal(pkt.flightMs, 576);
+
+    // Unknown/exited non-human sender or recipient must be skipped (never fall back to humanAnchor!)
+    sim.onMailSent({ fromId: 'ghost', toId: 'molly', kind: 'mail' });
+    sim.onMailSent({ fromId: 'molly', toId: 'exited-peer', kind: 'mail' });
+    sim.onMailSent({ fromId: 'hub', toId: 'exited-peer', kind: 'mail' });
+    assert.equal(sim.envelopes.length, 1);
+  });
+
+  it('computes quadratic ease-out hub packet flight, closing 3-dot trail, square bookend rings, and reduced-motion frame', () => {
+    assert.equal(easeOutQuad(0), 0);
+    assert.equal(easeOutQuad(0.5), 0.75);
+    assert.equal(easeOutQuad(1), 1);
+
+    const basePkt = {
+      startX: 400,
+      startY: 200,
+      endX: 0,
+      endY: 200,
+      flightMs: 1000,
+      sparkleMs: 340,
+    };
+
+    // At 200 ms: t=0.2 -> easeOutQuad(0.2)=0.36 -> d=144 -> x=256, y=200; launch ring expanding (halfSize=7)
+    const inFlight = computeHubPacketFrame({ ...basePkt, elapsedMs: 200 }, false);
+    assert.equal(inFlight.phase, 'flight');
+    assert.equal(inFlight.x, 256);
+    assert.equal(inFlight.y, 200);
+    assert.equal(inFlight.alpha, 1);
+    assert.deepEqual(inFlight.launchRing, { halfSize: 7, alpha: 1 - 200 / 340 });
+    assert.equal(inFlight.landingRing, null);
+    assert.equal(inFlight.tail.length, 3);
+    assert.deepEqual(
+      inFlight.tail.map((d) => d.x),
+      [261, 266, 271],
+    );
+    assert.deepEqual(
+      inFlight.tail.map((d) => d.alpha),
+      [0.7, 0.45, 0.2],
+    );
+
+    // Near landing (970 ms): packet has slowed so lagged trail closes up into the block
+    const settling = computeHubPacketFrame({ ...basePkt, elapsedMs: 970 }, false);
+    assert.equal(settling.phase, 'flight');
+    assert.ok(settling.tail.length < 3, 'trail dots should collapse into the block as it slows');
+
+    // Reduced motion drops the trail while keeping straight travel and launch ring
+    const reduced = computeHubPacketFrame({ ...basePkt, elapsedMs: 200 }, true);
+    assert.equal(reduced.phase, 'flight');
+    assert.equal(reduced.x, 256);
+    assert.equal(reduced.y, 200);
+    assert.deepEqual(reduced.tail, []);
+    assert.deepEqual(reduced.launchRing, { halfSize: 7, alpha: 1 - 200 / 340 });
+
+    // Halfway through 340 ms landing burst (elapsed = 1170 ms): square ring halfSize 3->10 -> 7, alpha 0.5
+    const burst = computeHubPacketFrame({ ...basePkt, elapsedMs: 1170 }, false);
+    assert.equal(burst.phase, 'burst');
+    assert.equal(burst.x, 0);
+    assert.equal(burst.y, 200);
+    assert.equal(burst.launchRing, null);
+    assert.deepEqual(burst.landingRing, { halfSize: 7, alpha: 0.5 });
+    assert.deepEqual(burst.tail, []);
   });
 });

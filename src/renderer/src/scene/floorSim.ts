@@ -43,8 +43,11 @@ export interface CatActor {
   durationMs: number;
 }
 
+export type EnvelopeVariant = 'envelope' | 'hub_packet';
+
 export interface FlyingEnvelope {
   id: number;
+  variant: EnvelopeVariant;
   toId: string;
   kind: MailKind;
   color: number;
@@ -69,10 +72,14 @@ export interface FloorSimConfig {
   mailMinFlightMs: number;
   mailMaxFlightMs: number;
   mailSparkleMs: number;
+  hubPacketSpeedPxPerSec: number;
+  hubPacketMinFlightMs: number;
+  hubPacketMaxFlightMs: number;
 }
 
 export const MAX_ENVELOPES = 16;
 export const ENVELOPE_FLY_HEIGHT = 16;
+export const HUB_PACKET_COLOR = 0x6ab8c8; // TOKENS.skyPlate — infrastructure/signal color
 
 /**
  * Resolve the sprite skin index for a floor actor without falling back to skin 0
@@ -102,6 +109,9 @@ const DEFAULT_CONFIG: FloorSimConfig = {
   mailMinFlightMs: 800,
   mailMaxFlightMs: 2000,
   mailSparkleMs: 340,
+  hubPacketSpeedPxPerSec: 220,
+  hubPacketMinFlightMs: 450,
+  hubPacketMaxFlightMs: 1300,
 };
 
 const MAIL_COLORS: Record<MailKind, number> = {
@@ -341,36 +351,51 @@ export class FloorSimulation {
     this.syncCats(agents, isInitial);
   }
 
-  /** Trigger a minimal pixel flying envelope on a real `mail.sent` hub event (zero text bubbles). */
+  /**
+   * Trigger a minimal pixel flying envelope (or sky signal packet for `fromId === 'hub'`)
+   * on a real `mail.sent` hub event (zero text bubbles).
+   * Only `'human'` anchors to `humanAnchor()` and only `'hub'` anchors to the Hub server rack;
+   * unknown/exited non-human participants are skipped instead of falling back to the east edge.
+   */
   onMailSent(mail: { fromId: string; toId: string; kind: MailKind }): void {
     if (mail.fromId === mail.toId) return;
     if (this.envelopes.length >= MAX_ENVELOPES) return;
-    const anchor = this.humanAnchor();
-    const fromActor = this.actors.get(mail.fromId);
-    const toActor = this.actors.get(mail.toId);
-    const startX = fromActor ? fromActor.x : anchor.x;
-    const startY = fromActor ? fromActor.y - ENVELOPE_FLY_HEIGHT : anchor.y;
-    const endX = toActor ? toActor.x : anchor.x;
-    const endY = toActor ? toActor.y - ENVELOPE_FLY_HEIGHT : anchor.y;
-    const dist = Math.hypot(endX - startX, endY - startY);
-    const rawFlightMs =
-      this.cfg.mailSpeedPxPerSec > 0
-        ? Math.round((dist / this.cfg.mailSpeedPxPerSec) * 1000)
-        : this.cfg.mailMinFlightMs;
-    const flightMs = Math.min(
-      this.cfg.mailMaxFlightMs,
-      Math.max(this.cfg.mailMinFlightMs, rawFlightMs),
-    );
-    const color = MAIL_COLORS[mail.kind] ?? MAIL_COLORS.mail;
+    const isHub = mail.fromId === 'hub';
+    const isHumanFrom = mail.fromId === 'human';
+    const isHumanTo = mail.toId === 'human';
+
+    const fromActor = !isHub && !isHumanFrom ? this.actors.get(mail.fromId) : undefined;
+    const toActor = !isHumanTo ? this.actors.get(mail.toId) : undefined;
+    if (!isHub && !isHumanFrom && !fromActor) return;
+    if (!isHumanTo && !toActor) return;
+
+    const startPos = isHub
+      ? this.hubAnchor()
+      : isHumanFrom
+        ? this.humanAnchor()
+        : { x: (fromActor as FloorActor).x, y: (fromActor as FloorActor).y - ENVELOPE_FLY_HEIGHT };
+    const endPos = isHumanTo
+      ? this.humanAnchor()
+      : { x: (toActor as FloorActor).x, y: (toActor as FloorActor).y - ENVELOPE_FLY_HEIGHT };
+
+    const variant: EnvelopeVariant = isHub ? 'hub_packet' : 'envelope';
+    const dist = Math.hypot(endPos.x - startPos.x, endPos.y - startPos.y);
+    const speed = isHub ? this.cfg.hubPacketSpeedPxPerSec : this.cfg.mailSpeedPxPerSec;
+    const minMs = isHub ? this.cfg.hubPacketMinFlightMs : this.cfg.mailMinFlightMs;
+    const maxMs = isHub ? this.cfg.hubPacketMaxFlightMs : this.cfg.mailMaxFlightMs;
+    const rawFlightMs = speed > 0 ? Math.round((dist / speed) * 1000) : minMs;
+    const flightMs = Math.min(maxMs, Math.max(minMs, rawFlightMs));
+    const color = isHub ? HUB_PACKET_COLOR : (MAIL_COLORS[mail.kind] ?? MAIL_COLORS.mail);
     this.envelopes.push({
       id: this.nextEnvId++,
+      variant,
       toId: mail.toId,
       kind: mail.kind,
       color,
-      startX,
-      startY,
-      endX,
-      endY,
+      startX: startPos.x,
+      startY: startPos.y,
+      endX: endPos.x,
+      endY: endPos.y,
       elapsedMs: 0,
       flightMs,
       sparkleMs: this.cfg.mailSparkleMs,
@@ -656,6 +681,19 @@ export class FloorSimulation {
     return {
       x: this.manifest.nativeWidth - 6,
       y: Math.round(this.manifest.nativeHeight / 2),
+    };
+  }
+
+  /** LED panel center of the Hub server rack (`serverRacks[last]` / `serverRack`). */
+  private hubAnchor(): Point {
+    const racks = this.manifest.props.serverRacks;
+    const hubRack =
+      racks && racks.length > 0
+        ? (racks[racks.length - 1] ?? this.manifest.props.serverRack)
+        : this.manifest.props.serverRack;
+    return {
+      x: Math.round(hubRack.x + hubRack.frameW / 2),
+      y: Math.round(hubRack.y + Math.min(30, hubRack.frameH * 0.625)),
     };
   }
 

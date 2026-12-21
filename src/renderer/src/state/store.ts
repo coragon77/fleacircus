@@ -7,7 +7,13 @@ import {
   inferNameGender,
   pickDefaultSkin,
 } from '../../../shared/skins.js';
-import type { AgentRecord, HubHealth, MailKind, SwarmWorkerRecord } from '../../../shared/types.js';
+import type {
+  AgentRecord,
+  Engine,
+  HubHealth,
+  MailKind,
+  SwarmWorkerRecord,
+} from '../../../shared/types.js';
 
 export {
   type CharacterGender,
@@ -26,10 +32,13 @@ export interface MailVisualEvent {
   kind: MailKind;
 }
 
+const MAX_RECENT_MAIL_EVENTS = 32;
+
 export interface CockpitState {
   hubConnected: boolean;
   hubHydrated: boolean;
   health: HubHealth | null;
+  defaultArgs: Partial<Record<Engine, string[]>>;
   agents: AgentRecord[];
   exitedAgents: Record<string, AgentExitedRecord>;
   retiringIds: Record<string, true>;
@@ -41,6 +50,7 @@ export interface CockpitState {
   shift: ShiftMode;
   tickerText: string;
   lastMailEvent: MailVisualEvent | null;
+  recentMailEvents: MailVisualEvent[];
 }
 
 export type CockpitAction =
@@ -60,6 +70,7 @@ export function createInitialState(initialShift: ShiftMode = 'day'): CockpitStat
     hubConnected: false,
     hubHydrated: false,
     health: null,
+    defaultArgs: {},
     agents: [],
     exitedAgents: {},
     retiringIds: {},
@@ -71,6 +82,7 @@ export function createInitialState(initialShift: ShiftMode = 'day'): CockpitStat
     shift: initialShift,
     tickerText: 'Connecting to fleacircus hub…',
     lastMailEvent: null,
+    recentMailEvents: [],
   };
 }
 
@@ -364,6 +376,7 @@ function reduceHubMessage(state: CockpitState, msg: HubPushMessage): CockpitStat
         hubConnected: true,
         hubHydrated: true,
         health: snap.health,
+        defaultArgs: snap.defaultArgs ?? state.defaultArgs,
         agents: snap.agents,
         exitedAgents: nextExited,
         retiringIds: nextRetiring,
@@ -481,17 +494,22 @@ function reduceHubMessage(state: CockpitState, msg: HubPushMessage): CockpitStat
       const m = msg.mail;
       const prevUnread = state.unreadByAgent[m.toId] ?? 0;
       const addsUnread = m.kind === 'mail' || m.kind === 'fyi';
+      const mailEvent: MailVisualEvent = {
+        seq: (state.lastMailEvent?.seq ?? 0) + 1,
+        fromId: m.fromId,
+        toId: m.toId,
+        kind: m.kind,
+      };
+      const recentMailEvents = [...state.recentMailEvents, mailEvent].slice(
+        -MAX_RECENT_MAIL_EVENTS,
+      );
       return {
         ...state,
         unreadByAgent: addsUnread
           ? { ...state.unreadByAgent, [m.toId]: prevUnread + 1 }
           : state.unreadByAgent,
-        lastMailEvent: {
-          seq: (state.lastMailEvent?.seq ?? 0) + 1,
-          fromId: m.fromId,
-          toId: m.toId,
-          kind: m.kind,
-        },
+        lastMailEvent: mailEvent,
+        recentMailEvents,
         tickerText: `Mail (${m.kind}) ${m.fromId} → ${m.toId}`,
       };
     }

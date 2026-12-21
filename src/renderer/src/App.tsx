@@ -680,6 +680,7 @@ export function App() {
               hubOk={ptydOk}
               hubHydrated={state.hubHydrated}
               lastMailEvent={state.lastMailEvent}
+              recentMailEvents={state.recentMailEvents}
               onSelectAgent={(id) => {
                 setHistoryOpen(false);
                 setMailOpen(false);
@@ -903,6 +904,7 @@ export function App() {
           agents={state.agents}
           skinMap={skinMap}
           initialSeat={spawnSeat}
+          defaultArgs={state.defaultArgs}
           onPickDirectory={(def) => api.pickDirectory(def)}
           onSpawn={handleSpawn}
           onClose={() => setSpawnSeat(false)}

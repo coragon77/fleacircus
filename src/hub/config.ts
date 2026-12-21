@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { ENGINES, type Engine } from '../shared/types.js';
+import { BUILTIN_DEFAULT_ARGS, ENGINES, type Engine } from '../shared/types.js';
 
 export interface FleacircusConfig {
   defaultArgs?: Partial<Record<Engine, string[]>>;
@@ -53,7 +53,7 @@ export function loadFleacircusConfig(configPath?: string): FleacircusConfig {
         const cleaned = val.filter(
           (item): item is string => typeof item === 'string' && item.length > 0,
         );
-        if (cleaned.length > 0) defaultArgs[engine] = cleaned;
+        defaultArgs[engine] = cleaned;
       }
     }
     return { defaultArgs };
@@ -62,6 +62,23 @@ export function loadFleacircusConfig(configPath?: string): FleacircusConfig {
     process.stderr.write(`[hub] failed to parse ${configPath}: ${msg}\n`);
     return {};
   }
+}
+
+/**
+ * Resolve effective per-engine default CLI flags:
+ * - When `configPath` is omitted (isolated tests), returns `{}` so host defaults never leak into tests.
+ * - Otherwise starts from `BUILTIN_DEFAULT_ARGS` and overlays any engine explicitly configured in
+ *   `config.json` (including `[]` to disable an engine's built-in default).
+ */
+export function resolveDefaultArgs(configPath?: string): Partial<Record<Engine, string[]>> {
+  if (!configPath) return {};
+  const fileDefaults = loadFleacircusConfig(configPath).defaultArgs ?? {};
+  const out: Partial<Record<Engine, string[]>> = {};
+  for (const engine of ENGINES) {
+    const override = fileDefaults[engine];
+    out[engine] = override !== undefined ? [...override] : [...BUILTIN_DEFAULT_ARGS[engine]];
+  }
+  return out;
 }
 
 /**

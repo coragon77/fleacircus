@@ -1,6 +1,11 @@
 import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import type { FloorManifest, SpawnAgentParams } from '../../../shared/ipc.js';
-import { type AgentRecord, ENGINES, type Engine } from '../../../shared/types.js';
+import {
+  type AgentRecord,
+  BUILTIN_DEFAULT_ARGS,
+  ENGINES,
+  type Engine,
+} from '../../../shared/types.js';
 import {
   getRosterDisplayName,
   parseExtraArgs,
@@ -14,6 +19,7 @@ interface SpawnModalProps {
   agents: AgentRecord[];
   skinMap: ReadonlyMap<string, number>;
   initialSeat: number | null;
+  defaultArgs?: Partial<Record<Engine, string[]>>;
   onPickDirectory: (defaultPath?: string) => Promise<string | null>;
   onSpawn: (params: SpawnAgentParams, skinIndex?: number) => Promise<void>;
   onClose: () => void;
@@ -52,7 +58,8 @@ function saveRecentCwd(cwd: string): void {
 }
 
 export function SpawnModal(props: SpawnModalProps) {
-  const { manifest, agents, skinMap, initialSeat, onPickDirectory, onSpawn, onClose } = props;
+  const { manifest, agents, skinMap, initialSeat, defaultArgs, onPickDirectory, onSpawn, onClose } =
+    props;
   const savedEngine = (localStorage.getItem(LS_LAST_ENGINE) as Engine | null) ?? 'claude';
   const defaultEngine: Engine = ENGINES.includes(savedEngine) ? savedEngine : 'claude';
   const recentCwds = useMemo(() => loadRecentCwds(), []);
@@ -162,6 +169,8 @@ export function SpawnModal(props: SpawnModalProps) {
   };
 
   const freeDesks = (manifest?.desks ?? []).filter((d) => !occupied.has(d.seat));
+  const engineDefaults = defaultArgs?.[engine] ?? BUILTIN_DEFAULT_ARGS[engine];
+  const defaultFlagsLabel = engineDefaults.join(' ');
 
   return (
     <dialog
@@ -293,19 +302,17 @@ export function SpawnModal(props: SpawnModalProps) {
         <div className="field-group">
           <label className="field-label" htmlFor="spawn-extra">
             <span>Extra CLI Flags (remembered per engine)</span>
+            <span
+              style={{ color: 'var(--muted)' }}
+              title="Applied automatically unless overridden by an explicit permission/approval flag"
+            >
+              {defaultFlagsLabel ? `default: ${defaultFlagsLabel}` : 'no defaults'}
+            </span>
           </label>
           <input
             id="spawn-extra"
             className="fc-input"
-            placeholder={
-              engine === 'claude'
-                ? '--permission-mode acceptEdits'
-                : engine === 'agy'
-                  ? '--mode auto'
-                  : engine === 'omp'
-                    ? '--thinking high'
-                    : 'optional flags…'
-            }
+            placeholder={defaultFlagsLabel || 'optional flags…'}
             value={extraArgsText}
             onChange={(e) => setExtraArgsText(e.target.value)}
           />

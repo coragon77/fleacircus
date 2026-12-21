@@ -20,7 +20,7 @@ import {
   type SwarmWorkerRecord,
 } from '../shared/types.js';
 import { createClaudeSubagentAdapter } from './claudeSubagentAdapter.js';
-import { loadFleacircusConfig, mergeDefaultArgs } from './config.js';
+import { mergeDefaultArgs, resolveDefaultArgs } from './config.js';
 import { HubDb } from './db.js';
 import {
   ENGINE_TRAITS,
@@ -413,6 +413,7 @@ export class HubServer {
       unreadByAgent: this.db.unreadCountsByAgent(),
       health: this.getHealth(),
       swarmWorkers: this.getAllObservedWorkers(),
+      defaultArgs: resolveDefaultArgs(this.opts.configPath),
     };
   }
 
@@ -630,7 +631,7 @@ export class HubServer {
             : extraArgs;
           const configDefaults = noDefaults
             ? []
-            : (loadFleacircusConfig(this.opts.configPath).defaultArgs?.[engine] ?? []);
+            : (resolveDefaultArgs(this.opts.configPath)[engine] ?? []);
           const mergedExtraArgs =
             configDefaults.length > 0
               ? mergeDefaultArgs(engine, configDefaults, explicitWithModel)

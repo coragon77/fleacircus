@@ -50,6 +50,7 @@ interface OfficeFloorProps {
   hubOk: boolean;
   hubHydrated: boolean;
   lastMailEvent: MailVisualEvent | null;
+  recentMailEvents?: readonly MailVisualEvent[];
   onSelectAgent: (agentId: string) => void;
   onClickEmptyDesk: (seat: number) => void;
   onClickServerRoom?: () => void;
@@ -299,6 +300,7 @@ export function OfficeFloor(props: OfficeFloorProps) {
     hubOk,
     hubHydrated,
     lastMailEvent,
+    recentMailEvents,
     onSelectAgent,
     onClickEmptyDesk,
     onClickServerRoom,
@@ -438,6 +440,8 @@ export function OfficeFloor(props: OfficeFloorProps) {
     return () => ro.disconnect();
   }, [manifest.nativeWidth, manifest.nativeHeight]);
 
+  const lastMailSeqRef = useRef(0);
+
   // Feed live hub agents + mail events into FloorSimulation (wait for first real snapshot
   // so existing agents snap to their desks instead of walking in from the door on startup!)
   useEffect(() => {
@@ -446,8 +450,22 @@ export function OfficeFloor(props: OfficeFloorProps) {
   }, [agents, hubHydrated]);
 
   useEffect(() => {
-    if (lastMailEvent) simRef.current?.onMailSent(lastMailEvent);
-  }, [lastMailEvent]);
+    if (!hubHydrated) return;
+    const sim = simRef.current;
+    if (!sim) return;
+    if (recentMailEvents && recentMailEvents.length > 0) {
+      for (const ev of recentMailEvents) {
+        if (ev.seq <= lastMailSeqRef.current) continue;
+        lastMailSeqRef.current = ev.seq;
+        sim.onMailSent(ev);
+      }
+      return;
+    }
+    if (lastMailEvent && lastMailEvent.seq > lastMailSeqRef.current) {
+      lastMailSeqRef.current = lastMailEvent.seq;
+      sim.onMailSent(lastMailEvent);
+    }
+  }, [recentMailEvents, lastMailEvent, hubHydrated]);
 
   // Boot Pixi v8 Application once and load all generated LimeZu textures.
   useEffect(() => {
@@ -1488,7 +1506,7 @@ export function OfficeFloor(props: OfficeFloorProps) {
           activeEnvelopeIds.add(env.id);
           let node = s.envelopeNodes.get(env.id);
           if (!node) {
-            node = new EnvelopeRenderNode(env.color);
+            node = new EnvelopeRenderNode(env.color, env.variant);
             s.envelopeLayer.addChild(node.container);
             s.envelopeNodes.set(env.id, node);
           }

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { parseArgs, runCli } from '../src/cli/index.js';
-import { loadFleacircusConfig, mergeDefaultArgs } from '../src/hub/config.js';
+import { loadFleacircusConfig, mergeDefaultArgs, resolveDefaultArgs } from '../src/hub/config.js';
 import { HubServer } from '../src/hub/server.js';
 import { PtydServer } from '../src/ptyd/server.js';
 import { CLI_COMMAND_SPECS } from '../src/shared/cliSpec.js';
@@ -211,9 +211,72 @@ describe('per-engine config defaults (config.json + mergeDefaultArgs + hub spawn
         '--thinking',
         'high',
       ]);
+
+      // Explicit empty array in config.json disables the built-in default for that engine only
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          defaultArgs: {
+            claude: [],
+          },
+        }),
+        'utf8',
+      );
+      const s4 = await cli(['agent', 'spawn', 'Delta', '--engine', 'claude', '--cwd', dir]);
+      assert.equal(s4.code, 0, s4.err);
+      assert.deepEqual(hub.db.getAgent('delta')?.extraArgs, []);
+
+      // Unmentioned engines still inherit built-in defaults (and snapshot advertises them)
+      const s5 = await cli(['agent', 'spawn', 'Echo', '--engine', 'agy', '--cwd', dir]);
+      assert.equal(s5.code, 0, s5.err);
+      assert.deepEqual(hub.db.getAgent('echo')?.extraArgs, ['--dangerously-skip-permissions']);
+      const snap = hub.getSnapshot();
+      assert.deepEqual(snap.defaultArgs?.claude, []);
+      assert.deepEqual(snap.defaultArgs?.agy, ['--dangerously-skip-permissions']);
+      assert.deepEqual(snap.defaultArgs?.vibe, ['--smart-approve']);
     } finally {
       await hub.stop();
       await ptyd.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('provides built-in per-engine defaults when configPath is set (even without config.json) while keeping undefined configPath isolated', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-builtin-'));
+    try {
+      // Isolated tests (undefined configPath) stay empty
+      assert.deepEqual(resolveDefaultArgs(undefined), {});
+
+      // Missing config.json -> built-in de facto defaults apply for all 5 engines
+      const missingPath = join(dir, 'does-not-exist.json');
+      assert.deepEqual(resolveDefaultArgs(missingPath), {
+        claude: ['--dangerously-skip-permissions'],
+        agy: ['--dangerously-skip-permissions'],
+        vibe: ['--smart-approve'],
+        pi: ['--approve'],
+        omp: ['--approval-mode=yolo'],
+      });
+
+      // Partial config.json overrides only specified engines (including explicit [] opt-out)
+      const partialPath = join(dir, 'config.json');
+      writeFileSync(
+        partialPath,
+        JSON.stringify({
+          defaultArgs: {
+            claude: ['--permission-mode', 'acceptEdits'],
+            agy: [],
+          },
+        }),
+        'utf8',
+      );
+      assert.deepEqual(resolveDefaultArgs(partialPath), {
+        claude: ['--permission-mode', 'acceptEdits'],
+        agy: [],
+        vibe: ['--smart-approve'],
+        pi: ['--approve'],
+        omp: ['--approval-mode=yolo'],
+      });
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

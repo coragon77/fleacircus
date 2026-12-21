@@ -14,6 +14,15 @@ export const DEFAULT_SEAT_ORDER: readonly number[] = [
 export type Engine = 'claude' | 'agy' | 'pi' | 'omp' | 'vibe';
 export const ENGINES: readonly Engine[] = ['claude', 'agy', 'pi', 'omp', 'vibe'] as const;
 
+/** Built-in default approval/trust CLI flags per engine (overridable via `~/.config/fleacircus/config.json`). */
+export const BUILTIN_DEFAULT_ARGS: Readonly<Record<Engine, readonly string[]>> = {
+  claude: ['--dangerously-skip-permissions'],
+  agy: ['--dangerously-skip-permissions'],
+  vibe: ['--smart-approve'],
+  pi: ['--approve'],
+  omp: ['--approval-mode=yolo'],
+};
+
 export type AgentState = 'spawning' | 'working' | 'waiting' | 'idle' | 'exited';
 export type MailKind = 'mail' | 'fyi';
 
@@ -250,4 +259,6 @@ export interface HubSnapshot {
   unreadByAgent: Record<string, number>;
   health: HubHealth;
   swarmWorkers?: SwarmWorkerRecord[];
+  /** Active per-engine default CLI flags (built-ins overlaid with `~/.config/fleacircus/config.json`). */
+  defaultArgs?: Partial<Record<Engine, string[]>>;
 }

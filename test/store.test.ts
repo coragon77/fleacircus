@@ -493,4 +493,65 @@ describe('Cockpit renderer store invariants', () => {
     assert.equal(resolveVisibleSwarmParentId('dwight', 'sub-1', workers), 'pam');
     assert.equal(resolveVisibleSwarmParentId('jim', null, workers), null);
   });
+
+  it('captures snapshot defaultArgs and preserves rapid simultaneous mail.sent events in a bounded queue', () => {
+    let s = createInitialState('day');
+    s = reduceCockpit(s, {
+      type: 'hub',
+      msg: {
+        type: 'snapshot',
+        snapshot: makeSnapshot({
+          defaultArgs: {
+            claude: ['--dangerously-skip-permissions'],
+            vibe: ['--smart-approve'],
+          },
+        }),
+      },
+    });
+    assert.deepEqual(s.defaultArgs, {
+      claude: ['--dangerously-skip-permissions'],
+      vibe: ['--smart-approve'],
+    });
+
+    // Two simultaneous mail.sent events (e.g. `mail --to molly,lucy`) must both remain queued
+    s = reduceCockpit(s, {
+      type: 'hub',
+      msg: {
+        type: 'mail.sent',
+        mail: {
+          id: 1,
+          fromId: 'adam',
+          toId: 'molly',
+          kind: 'mail',
+          body: 'hi',
+          readAt: null,
+          createdAt: 10,
+        },
+      },
+    });
+    s = reduceCockpit(s, {
+      type: 'hub',
+      msg: {
+        type: 'mail.sent',
+        mail: {
+          id: 2,
+          fromId: 'adam',
+          toId: 'lucy',
+          kind: 'mail',
+          body: 'hi',
+          readAt: null,
+          createdAt: 10,
+        },
+      },
+    });
+    assert.equal(s.lastMailEvent?.seq, 2);
+    assert.equal(s.lastMailEvent?.toId, 'lucy');
+    assert.deepEqual(
+      s.recentMailEvents.map((e) => ({ seq: e.seq, fromId: e.fromId, toId: e.toId })),
+      [
+        { seq: 1, fromId: 'adam', toId: 'molly' },
+        { seq: 2, fromId: 'adam', toId: 'lucy' },
+      ],
+    );
+  });
 });
