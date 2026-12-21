@@ -103,9 +103,9 @@ describe('WebglLruTracker', () => {
 });
 
 describe('PendingOutputBuffer', () => {
-  it('returns null on flush when empty and preserves ordered streaming data without reset', () => {
+  it('returns null on flush when empty and preserves ordered streaming data without reset or resync', () => {
     const buf = new PendingOutputBuffer();
-    assert.equal(PENDING_BUFFER_MAX_BYTES, 64 * 1024);
+    assert.equal(PENDING_BUFFER_MAX_BYTES, 256 * 1024);
     assert.equal(buf.flush(), null);
 
     buf.appendData('');
@@ -115,20 +115,29 @@ describe('PendingOutputBuffer', () => {
     buf.appendData('hello ');
     buf.appendData('world');
     assert.equal(buf.hasReset, false);
+    assert.equal(buf.needsResync, false);
     assert.equal(buf.length, 11);
-    assert.deepEqual(buf.flush(), { reset: false, text: 'hello world' });
+    assert.deepEqual(buf.flush(), { reset: false, needsResync: false, text: 'hello world' });
     assert.equal(buf.isEmpty, true);
     assert.equal(buf.flush(), null);
   });
 
-  it('replaces buffered data with reset payload when replay or resync arrives while hidden', () => {
+  it('preserves authoritative ptyd replay mode headers (>64 KB) plus live tail without triggering resync', () => {
     const buf = new PendingOutputBuffer();
+    const modeHeader = '\x1b[?1049h\x1b[>5u\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?2004h';
+    const replayPayload = `${modeHeader}${'R'.repeat(65_536)}`;
     buf.appendData('stale-before-replay');
-    buf.replaceWithReset('fresh-replay');
+    buf.replaceWithReset(replayPayload);
     buf.appendData('+tail');
 
     assert.equal(buf.hasReset, true);
-    assert.deepEqual(buf.flush(), { reset: true, text: 'fresh-replay+tail' });
+    assert.equal(buf.needsResync, false);
+    const flushed = buf.flush();
+    assert.ok(flushed !== null);
+    assert.equal(flushed.reset, true);
+    assert.equal(flushed.needsResync, false);
+    assert.ok(flushed.text.startsWith(modeHeader));
+    assert.ok(flushed.text.endsWith('+tail'));
   });
 
   it('flushes empty replay/resync so term.reset and redraw still run when revealed', () => {
@@ -137,50 +146,69 @@ describe('PendingOutputBuffer', () => {
     buf.replaceWithReset('');
 
     assert.equal(buf.isEmpty, false);
-    assert.deepEqual(buf.flush(), { reset: true, text: '' });
+    assert.deepEqual(buf.flush(), { reset: true, needsResync: false, text: '' });
     assert.equal(buf.flush(), null);
   });
 
-  it('caps streaming overflow to the latest 64 KB tail and marks reset: true', () => {
+  it('caps streaming overflow to the latest tail and flags needsResync so live slots resync modes from ptyd', () => {
     const buf = new PendingOutputBuffer();
-    buf.appendData('A'.repeat(40_000));
-    buf.appendData('B'.repeat(30_000));
+    buf.appendData('A'.repeat(160_000));
+    buf.appendData('B'.repeat(120_000));
 
     assert.equal(buf.hasReset, true);
-    assert.equal(buf.length, 65_536);
+    assert.equal(buf.needsResync, true);
+    assert.equal(buf.length, PENDING_BUFFER_MAX_BYTES);
 
     const flushed = buf.flush();
     assert.ok(flushed !== null);
     assert.equal(flushed.reset, true);
-    assert.equal(flushed.text.length, 65_536);
-    assert.equal(flushed.text, `${'A'.repeat(35_536)}${'B'.repeat(30_000)}`);
+    assert.equal(flushed.needsResync, true);
+    assert.equal(flushed.text.length, PENDING_BUFFER_MAX_BYTES);
+    assert.equal(
+      flushed.text,
+      `${'A'.repeat(PENDING_BUFFER_MAX_BYTES - 120_000)}${'B'.repeat(120_000)}`,
+    );
+    assert.equal(buf.needsResync, false);
+  });
+
+  it('clears needsResync when a fresh authoritative replay replaces an overflowed buffer', () => {
+    const buf = new PendingOutputBuffer(10);
+    buf.appendData('123456789012345');
+    assert.equal(buf.needsResync, true);
+
+    buf.replaceWithReset('\x1b[?1049hfresh');
+    assert.equal(buf.hasReset, true);
+    assert.equal(buf.needsResync, false);
+    assert.deepEqual(buf.flush(), { reset: true, needsResync: false, text: '\x1b[?1049hfresh' });
   });
 
   it('drops whole leading chunks on multi-chunk overflow and preserves latest exact tail', () => {
     const buf = new PendingOutputBuffer(10);
     buf.appendData('11111');
     buf.appendData('222222');
-    assert.deepEqual(buf.flush(), { reset: true, text: '1111222222' });
+    assert.deepEqual(buf.flush(), { reset: true, needsResync: true, text: '1111222222' });
 
     buf.appendData('aaaaa');
     buf.appendData('bbbb');
     buf.appendData('ccccccc');
-    assert.deepEqual(buf.flush(), { reset: true, text: 'bbbccccccc' });
+    assert.deepEqual(buf.flush(), { reset: true, needsResync: true, text: 'bbbccccccc' });
   });
 
   it('does not leave an orphaned UTF-16 low surrogate when truncating a single chunk', () => {
     const buf = new PendingOutputBuffer(10);
     buf.appendData(`😀${'x'.repeat(9)}`);
     const flushed = buf.flush();
-    assert.deepEqual(flushed, { reset: true, text: 'xxxxxxxxx' });
+    assert.deepEqual(flushed, { reset: true, needsResync: true, text: 'xxxxxxxxx' });
   });
 
-  it('clear() discards pending data and reset state', () => {
-    const buf = new PendingOutputBuffer();
-    buf.replaceWithReset('discard-me');
+  it('clear() discards pending data, reset, and resync state', () => {
+    const buf = new PendingOutputBuffer(10);
+    buf.appendData('overflow-buffer-data');
+    assert.equal(buf.needsResync, true);
     buf.clear();
     assert.equal(buf.isEmpty, true);
     assert.equal(buf.hasReset, false);
+    assert.equal(buf.needsResync, false);
     assert.equal(buf.flush(), null);
   });
 });

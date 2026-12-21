@@ -1,8 +1,15 @@
 export const MAX_WEBGL_CONTEXTS = 6;
-export const PENDING_BUFFER_MAX_BYTES = 64 * 1024;
+export const PENDING_BUFFER_MAX_BYTES = 256 * 1024;
 
 export interface FlushedPendingBuffer {
   reset: boolean;
+  /**
+   * True when hidden output overflowed `maxBytes` and truncated leading bytes (which may have
+   * dropped mode-setup sequences like `?1049h`/`?1002h`/`?1006h`/`?2004h`/`>5u` or split an
+   * escape sequence). Live slots must re-attach/resync from `ptyd` (`evictedModes.snapshot(ring)`)
+   * instead of calling `term.reset()` with a raw mode-stripped tail.
+   */
+  needsResync: boolean;
   text: string;
 }
 
@@ -93,13 +100,16 @@ function sliceTailSafe(text: string, dropChars: number): string {
 
 /**
  * Bounded per-slot pending output buffer used while a terminal slot is hidden.
- * Replay/resync events replace the buffer with `{ reset: true, text }`; streaming data
- * that overflows the cap keeps the latest tail and marks `reset: true`.
+ * Replay/resync events replace the buffer with `{ reset: true, needsResync: false, text }`
+ * (preserving `ptyd`'s mode header); streaming data that overflows the cap marks
+ * `needsResync: true` so live slots pull an authoritative mode-preserving snapshot from `ptyd`
+ * while still keeping the latest tail as a read-only fallback if the process exits while hidden.
  */
 export class PendingOutputBuffer {
   private chunks: string[] = [];
   private totalLength = 0;
   private needsReset = false;
+  private overflowed = false;
 
   constructor(private readonly maxBytes = PENDING_BUFFER_MAX_BYTES) {}
 
@@ -115,18 +125,24 @@ export class PendingOutputBuffer {
     return this.needsReset;
   }
 
+  get needsResync(): boolean {
+    return this.overflowed;
+  }
+
   appendData(text: string): void {
     if (text.length === 0) return;
     this.chunks.push(text);
     this.totalLength += text.length;
     if (this.totalLength > this.maxBytes) {
       this.needsReset = true;
+      this.overflowed = true;
       this.trimToTail();
     }
   }
 
   replaceWithReset(text: string): void {
     this.needsReset = true;
+    this.overflowed = false;
     this.chunks = text.length > 0 ? [text] : [];
     this.totalLength = text.length;
   }
@@ -134,7 +150,11 @@ export class PendingOutputBuffer {
   flush(): FlushedPendingBuffer | null {
     if (this.isEmpty) return null;
     const text = this.chunks.length === 1 ? (this.chunks[0] ?? '') : this.chunks.join('');
-    const result: FlushedPendingBuffer = { reset: this.needsReset, text };
+    const result: FlushedPendingBuffer = {
+      reset: this.needsReset,
+      needsResync: this.overflowed,
+      text,
+    };
     this.clear();
     return result;
   }
@@ -143,6 +163,7 @@ export class PendingOutputBuffer {
     this.chunks = [];
     this.totalLength = 0;
     this.needsReset = false;
+    this.overflowed = false;
   }
 
   private trimToTail(): void {

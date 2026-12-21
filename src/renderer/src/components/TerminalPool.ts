@@ -58,7 +58,8 @@ function loadTermFontSize(): number {
 
 /**
  * Warm per-agent xterm.js pool with a bounded LRU WebGL pool (up to 6 persistent contexts),
- * bounded hidden-slot output buffering (64 KB), rAF-coalesced visible writes, font-ready
+ * bounded hidden-slot output buffering (256 KB, resyncing from ptyd on overflow to preserve
+ * DEC private modes and Kitty keyboard state), rAF-coalesced visible writes, font-ready
  * fitting, SIGWINCH redraw nudges on reattach/resync, bracketed paste, and read-only exited
  * retention.
  */
@@ -416,12 +417,19 @@ export class TerminalPool {
     this.attachWebgl(active);
     const flushed = active.pending.flush();
     if (flushed) {
-      if (flushed.reset) {
-        this.writeResetReplay(active, flushed.text);
-      } else if (flushed.text.length > 0) {
-        active.term.write(flushed.text);
+      if (flushed.needsResync && !active.exited) {
+        // Hidden output overflowed the client buffer: never call `term.reset()` with a raw
+        // mode-stripped tail (which wipes alt-screen, SGR mouse tracking, bracketed paste, and
+        // Kitty keyboard state). Pull an authoritative mode-preserving snapshot from ptyd instead.
+        void this.attachStream(active, true);
+      } else {
+        if (flushed.reset) {
+          this.writeResetReplay(active, flushed.text);
+        } else if (flushed.text.length > 0) {
+          active.term.write(flushed.text);
+        }
+        this.fitSlot(active, flushed.reset);
       }
-      this.fitSlot(active, flushed.reset);
     } else {
       this.fitSlot(active, false);
     }
