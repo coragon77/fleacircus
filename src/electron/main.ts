@@ -133,9 +133,7 @@ async function boot(): Promise<void> {
 
   ipcMain.handle('pty:attach', async (_ev, ptyId: string) => ptyBridge?.attach(ptyId));
   ipcMain.on('pty:detachView', (_ev, ptyId: string) => ptyBridge?.detachView(ptyId));
-  ipcMain.handle('pty:write', async (_ev, ptyId: string, data: string) =>
-    ptyBridge?.write(ptyId, data),
-  );
+  ipcMain.on('pty:write', (_ev, ptyId: string, data: string) => ptyBridge?.write(ptyId, data));
   ipcMain.handle('pty:resize', async (_ev, ptyId: string, cols: number, rows: number) =>
     ptyBridge?.resize(ptyId, cols, rows),
   );

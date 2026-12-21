@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
+import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -9,7 +10,12 @@ import { resolveNode24Binary, withNodeBinOnPath } from '../src/electron/env.js';
 import { HubServer } from '../src/hub/server.js';
 import { PtydServer } from '../src/ptyd/server.js';
 import type { HubPushMessage, PtyPushMessage } from '../src/shared/ipc.js';
-import { probeSocketAlive, rpcCallOnce } from '../src/shared/protocol.js';
+import {
+  attachLineReader,
+  probeSocketAlive,
+  rpcCallOnce,
+  writeJsonLine,
+} from '../src/shared/protocol.js';
 
 describe('Electron main bridges (HubBridge, PtyBridge, Node 24 resolver)', () => {
   it('resolves Node 24.x binary cleanly, prepends its bin dir to PATH (finding claude), and refuses invalid paths', () => {
@@ -92,10 +98,11 @@ describe('Electron main bridges (HubBridge, PtyBridge, Node 24 resolver)', () =>
       const att = await ptyBridge.attach('jim');
       assert.equal(att.detached, false);
       await ptyBridge.resize('jim', 100, 30);
-      await ptyBridge.write(
+      const writeResult = ptyBridge.write(
         'jim',
         "echo BRIDGE_OK_123; printf '\\033]2;⠋ Ticket 4400 Snapshot\\007\\033]2;⠙ Ticket 4400 Snapshot\\007'\n",
       );
+      assert.equal(writeResult, undefined, 'ptyBridge.write must be synchronous fire-and-forget');
       await waitFor(
         () => ptyMessages.some((m) => m.type === 'data' && m.text.includes('BRIDGE_OK_123')),
         3000,
@@ -168,7 +175,7 @@ describe('Electron main bridges (HubBridge, PtyBridge, Node 24 resolver)', () =>
       await assert.rejects(() => hubBridge.call('agent.detach', { id: 'jim' }), /kitty/i);
 
       // Trigger agent exit with explicit code 42 -> verify exitCode arrives over agent.exited!
-      await ptyBridge.write('jim', 'exit 42\n');
+      ptyBridge.write('jim', 'exit 42\n');
       await waitFor(
         () => hubMessages.some((m) => m.type === 'agent.exited' && m.agent.id === 'jim'),
         3000,
@@ -209,6 +216,178 @@ describe('Electron main bridges (HubBridge, PtyBridge, Node 24 resolver)', () =>
         await done;
       }
       await ptyd.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sends fire-and-forget writes with numeric ids without awaiting replies, preserves FIFO write/resize order across connect and reconnect, and handles closed/missing sockets safely', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-ctrl-'));
+    const sockPath = join(dir, 'ptyd.sock');
+    const missingSockPath = join(dir, 'missing.sock');
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    interface RecordedFrame {
+      conn: number;
+      id: number;
+      op: string;
+      params: Record<string, unknown>;
+    }
+    const frames: RecordedFrame[] = [];
+    const serverSockets = new Set<net.Socket>();
+    let connCount = 0;
+    let replyToWrites = false;
+    let writeErrorOnce: string | null = null;
+    let holdResize = false;
+
+    const server = net.createServer((sock) => {
+      const conn = ++connCount;
+      serverSockets.add(sock);
+      sock.on('close', () => serverSockets.delete(sock));
+      sock.on('error', () => {
+        /* ignore test reset errors */
+      });
+      attachLineReader(sock, (line) => {
+        const msg = JSON.parse(line) as { id: number; op: string; params: Record<string, unknown> };
+        frames.push({ conn, id: msg.id, op: msg.op, params: msg.params });
+        if (msg.op === 'write') {
+          if (writeErrorOnce !== null) {
+            const err = writeErrorOnce;
+            writeErrorOnce = null;
+            writeJsonLine(sock, { id: msg.id, ok: false, error: err });
+          } else if (replyToWrites) {
+            writeJsonLine(sock, { id: msg.id, ok: true, result: { written: true } });
+          }
+          return;
+        }
+        if (msg.op === 'resize' && !holdResize) {
+          writeJsonLine(sock, { id: msg.id, ok: true, result: { resized: true } });
+        }
+      });
+    });
+
+    await new Promise<void>((res) => server.listen(sockPath, res));
+    const bridge = new PtyBridge(sockPath, () => {});
+    const missingBridge = new PtyBridge(missingSockPath, () => {});
+    const closedWhileConnectingBridge = new PtyBridge(sockPath, () => {});
+
+    try {
+      // 1. Cold start: writes and resizes queued while connecting flush in exact FIFO order
+      //    with strictly increasing numeric ids (ptyd drops requests without numeric id).
+      assert.equal(bridge.write('a', 'first'), undefined);
+      const r1 = bridge.resize('a', 100, 30);
+      assert.equal(bridge.write('a', 'second'), undefined);
+      const r2 = bridge.resize('a', 120, 40);
+      assert.equal(bridge.write('a', 'third'), undefined);
+
+      await Promise.all([r1, r2]);
+      await waitFor(() => frames.length === 5, 2000);
+
+      assert.deepEqual(
+        frames.map((f) => ({
+          conn: f.conn,
+          id: f.id,
+          op: f.op,
+          payload:
+            f.op === 'write'
+              ? Buffer.from(String(f.params.b64), 'base64').toString('utf8')
+              : `${f.params.cols}x${f.params.rows}`,
+        })),
+        [
+          { conn: 1, id: 1, op: 'write', payload: 'first' },
+          { conn: 1, id: 2, op: 'resize', payload: '100x30' },
+          { conn: 1, id: 3, op: 'write', payload: 'second' },
+          { conn: 1, id: 4, op: 'resize', payload: '120x40' },
+          { conn: 1, id: 5, op: 'write', payload: 'third' },
+        ],
+      );
+
+      // 2. While already connected, a burst of writes arrives immediately with zero replies.
+      const beforeBurst = frames.length;
+      for (const ch of ['h', 'e', 'l', 'l', 'o']) {
+        assert.equal(bridge.write('a', ch), undefined);
+      }
+      await waitFor(() => frames.length === beforeBurst + 5, 2000);
+      assert.equal(
+        frames
+          .slice(beforeBurst)
+          .map((f) => Buffer.from(String(f.params.b64), 'base64').toString('utf8'))
+          .join(''),
+        'hello',
+      );
+
+      // 3. Unmatched ok and error replies for write frames are safely ignored without breaking resize RPCs.
+      replyToWrites = true;
+      writeErrorOnce = 'detached';
+      bridge.write('a', 'err-ignored');
+      bridge.write('a', 'ok-ignored');
+      await bridge.resize('a', 90, 25);
+
+      // 4. Server disconnects mid-RPC -> in-flight resize rejects cleanly, next write+resize reconnect in order.
+      holdResize = true;
+      replyToWrites = false;
+      const beforeDrop = frames.length;
+      const inflightResize = bridge.resize('a', 80, 24);
+      await waitFor(() => frames.length === beforeDrop + 1, 2000);
+      for (const s of serverSockets) s.destroy();
+      await assert.rejects(() => inflightResize, /socket closed/);
+
+      holdResize = false;
+      const beforeReconnect = frames.length;
+      bridge.write('a', 'after-drop-1');
+      const r3 = bridge.resize('a', 110, 35);
+      bridge.write('a', 'after-drop-2');
+      await r3;
+      await waitFor(() => frames.length === beforeReconnect + 3, 2000);
+      assert.deepEqual(
+        frames.slice(beforeReconnect).map((f) => ({
+          conn: f.conn,
+          op: f.op,
+          payload:
+            f.op === 'write'
+              ? Buffer.from(String(f.params.b64), 'base64').toString('utf8')
+              : `${f.params.cols}x${f.params.rows}`,
+        })),
+        [
+          { conn: 2, op: 'write', payload: 'after-drop-1' },
+          { conn: 2, op: 'resize', payload: '110x35' },
+          { conn: 2, op: 'write', payload: 'after-drop-2' },
+        ],
+      );
+
+      // 5. Missing socket: write never throws and leaks zero unhandled rejections.
+      assert.equal(missingBridge.write('a', 'lost'), undefined);
+      await assert.rejects(() => missingBridge.resize('a', 80, 24));
+
+      // 6. Close while connecting: queued write dropped (zero frames sent on any accepted socket),
+      //    queued resize rejected, and post-close write never opens a new connection.
+      const framesBeforeClosedBridge = frames.length;
+      closedWhileConnectingBridge.write('a', 'dropped-on-close');
+      const queuedResize = closedWhileConnectingBridge.resize('a', 80, 24);
+      closedWhileConnectingBridge.close();
+      await assert.rejects(() => queuedResize, /closed/);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(
+        frames.length,
+        framesBeforeClosedBridge,
+        'dropped write on closed bridge must never be transmitted',
+      );
+      const connAfterClose = connCount;
+      assert.equal(closedWhileConnectingBridge.write('a', 'after-close'), undefined);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(connCount, connAfterClose, 'post-close write must not open a new connection');
+      assert.equal(frames.length, framesBeforeClosedBridge);
+
+      assert.deepEqual(unhandled, [], 'no unhandled rejections allowed');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      bridge.close();
+      missingBridge.close();
+      closedWhileConnectingBridge.close();
+      for (const s of serverSockets) s.destroy();
+      await new Promise<void>((res) => server.close(() => res()));
       rmSync(dir, { recursive: true, force: true });
     }
   });

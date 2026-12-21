@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { closeSync, openSync } from 'node:fs';
+import * as net from 'node:net';
 import { join } from 'node:path';
 import type {
   AgentExitedRecord,
@@ -10,8 +11,10 @@ import type {
 import {
   NdjsonClient,
   type RuntimePaths,
+  attachLineReader,
   ensureSecureDir,
   probeSocketAlive,
+  writeJsonLine,
 } from '../shared/protocol.js';
 import type {
   AgentRecord,
@@ -239,12 +242,267 @@ export class HubBridge {
   }
 }
 
+type QueuedCtrlOp =
+  | { kind: 'send'; op: string; params: Record<string, unknown> }
+  | {
+      kind: 'call';
+      op: string;
+      params: Record<string, unknown>;
+      timeoutMs: number;
+      resolve: (v: unknown) => void;
+      reject: (e: Error) => void;
+    };
+
+interface PendingCtrlEntry {
+  resolve: (v: unknown) => void;
+  reject: (e: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+const CTRL_CONNECT_TIMEOUT_MS = 2000;
+const CTRL_CALL_TIMEOUT_MS = 15_000;
+
+/**
+ * Ordered NDJSON control-socket client for `ptyd.sock` write/resize.
+ * Fire-and-forget `send()` writes a numeric `id` (required by ptyd) without tracking
+ * a pending Promise or timeout timer, while queuing behind an in-flight connect so
+ * FIFO ordering with `call()` (e.g. `resize`) is preserved.
+ */
+class OrderedControlClient {
+  private socket: net.Socket | null = null;
+  private connecting: Promise<void> | null = null;
+  private connectingSocket: net.Socket | null = null;
+  private queue: QueuedCtrlOp[] = [];
+  private pending = new Map<number, PendingCtrlEntry>();
+  private nextId = 1;
+  private stopped = false;
+
+  constructor(private readonly sockPath: string) {}
+
+  get connected(): boolean {
+    return this.socket !== null && !this.socket.destroyed && this.socket.writable;
+  }
+
+  send(op: string, params: Record<string, unknown> = {}): void {
+    if (this.stopped) return;
+    if (this.connected && this.queue.length === 0 && this.socket) {
+      this.writeFrame(this.socket, op, params);
+      return;
+    }
+    this.queue.push({ kind: 'send', op, params });
+    this.ensureConnect();
+  }
+
+  call<T = unknown>(
+    op: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = CTRL_CALL_TIMEOUT_MS,
+  ): Promise<T> {
+    if (this.stopped) {
+      return Promise.reject(new Error(`control client closed: ${this.sockPath}`));
+    }
+    if (this.connected && this.queue.length === 0 && this.socket) {
+      return this.sendRpc<T>(this.socket, op, params, timeoutMs);
+    }
+    return new Promise<T>((resolve, reject) => {
+      this.queue.push({
+        kind: 'call',
+        op,
+        params,
+        timeoutMs,
+        resolve: resolve as (v: unknown) => void,
+        reject,
+      });
+      this.ensureConnect();
+    });
+  }
+
+  close(): void {
+    this.stopped = true;
+    this.failQueue(new Error(`control client closed: ${this.sockPath}`));
+    if (this.connectingSocket && !this.connectingSocket.destroyed) {
+      this.connectingSocket.destroy();
+    }
+    this.connectingSocket = null;
+    if (this.socket && !this.socket.destroyed) {
+      this.socket.destroy();
+    }
+    this.socket = null;
+    this.rejectAllPending(new Error(`socket closed: ${this.sockPath}`));
+  }
+
+  private writeFrame(sock: net.Socket, op: string, params: Record<string, unknown>): number | null {
+    if (sock.destroyed || !sock.writable) return null;
+    const id = this.nextId++;
+    try {
+      writeJsonLine(sock, { id, op, params });
+      return id;
+    } catch {
+      return null;
+    }
+  }
+
+  private sendRpc<T>(
+    sock: net.Socket,
+    op: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<T> {
+    const id = this.writeFrame(sock, op, params);
+    if (id === null) {
+      return Promise.reject(new Error(`not connected to ${this.sockPath}`));
+    }
+    return new Promise<T>((resolve, reject) => {
+      const entry: PendingCtrlEntry = {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+      };
+      if (timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`rpc timeout (${op})`));
+        }, timeoutMs);
+      }
+      this.pending.set(id, entry);
+    });
+  }
+
+  private ensureConnect(): void {
+    if (this.stopped || this.connecting || this.connected) return;
+    const p = this.connectOnce()
+      .then(() => {
+        if (this.stopped) {
+          this.failQueue(new Error(`control client closed: ${this.sockPath}`));
+          return;
+        }
+        this.flushQueue();
+      })
+      .catch((err) => {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.failQueue(error);
+      })
+      .finally(() => {
+        if (this.connecting === p) this.connecting = null;
+      });
+    this.connecting = p;
+  }
+
+  private connectOnce(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const sock = net.connect(this.sockPath);
+      this.connectingSocket = sock;
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (this.connectingSocket === sock) this.connectingSocket = null;
+        sock.destroy();
+        reject(new Error(`timeout connecting to ${this.sockPath}`));
+      }, CTRL_CONNECT_TIMEOUT_MS);
+
+      sock.once('connect', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.connectingSocket === sock) this.connectingSocket = null;
+        if (this.stopped) {
+          sock.destroy();
+          reject(new Error(`control client closed: ${this.sockPath}`));
+          return;
+        }
+        this.socket = sock;
+        attachLineReader(sock, (line) => this.handleLine(line));
+        sock.on('error', () => {
+          /* cleaned up in close */
+        });
+        sock.on('close', () => {
+          if (this.socket === sock) this.socket = null;
+          this.rejectAllPending(new Error(`socket closed: ${this.sockPath}`));
+          if (this.stopped) {
+            this.failQueue(new Error(`control client closed: ${this.sockPath}`));
+          } else if (this.queue.length > 0 && !this.connecting) {
+            this.ensureConnect();
+          }
+        });
+        resolve();
+      });
+
+      sock.once('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.connectingSocket === sock) this.connectingSocket = null;
+        sock.destroy();
+        reject(err);
+      });
+
+      sock.once('close', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.connectingSocket === sock) this.connectingSocket = null;
+        reject(new Error(`socket closed while connecting: ${this.sockPath}`));
+      });
+    });
+  }
+
+  private flushQueue(): void {
+    const sock = this.socket;
+    if (!sock || sock.destroyed || !sock.writable) {
+      this.failQueue(new Error(`not connected to ${this.sockPath}`));
+      return;
+    }
+    const items = this.queue;
+    this.queue = [];
+    for (const item of items) {
+      if (item.kind === 'send') {
+        this.writeFrame(sock, item.op, item.params);
+      } else {
+        this.sendRpc(sock, item.op, item.params, item.timeoutMs).then(item.resolve, item.reject);
+      }
+    }
+  }
+
+  private failQueue(err: Error): void {
+    if (this.queue.length === 0) return;
+    const items = this.queue;
+    this.queue = [];
+    for (const item of items) {
+      if (item.kind === 'call') item.reject(err);
+    }
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const [, entry] of this.pending) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  private handleLine(line: string): void {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (typeof msg.id !== 'number') return;
+    const entry = this.pending.get(msg.id);
+    if (!entry) return;
+    this.pending.delete(msg.id);
+    if (entry.timer) clearTimeout(entry.timer);
+    if (msg.ok) entry.resolve(msg.result);
+    else entry.reject(new Error(typeof msg.error === 'string' ? msg.error : 'rpc error'));
+  }
+}
+
 /**
  * Direct `ptyd.sock` bridge: one control socket for write/resize plus one dedicated
  * attach stream socket per viewed `ptyId` so slow viewers never stall other terminals.
  */
 export class PtyBridge {
-  private readonly ctrl: NdjsonClient;
+  private readonly ctrl: OrderedControlClient;
   private readonly streams = new Map<string, NdjsonClient>();
   private stopped = false;
 
@@ -252,13 +510,7 @@ export class PtyBridge {
     private readonly ptydSock: string,
     private readonly emit: (msg: PtyPushMessage) => void,
   ) {
-    this.ctrl = new NdjsonClient(ptydSock);
-  }
-
-  private async ensureCtrl(): Promise<void> {
-    if (!this.ctrl.connected) {
-      await this.ctrl.connect(2000);
-    }
+    this.ctrl = new OrderedControlClient(ptydSock);
   }
 
   async attach(ptyId: string): Promise<{ detached: boolean }> {
@@ -300,16 +552,16 @@ export class PtyBridge {
     }
   }
 
-  async write(ptyId: string, data: string): Promise<void> {
-    await this.ensureCtrl();
-    await this.ctrl.call('write', {
+  write(ptyId: string, data: string): void {
+    if (this.stopped) return;
+    this.ctrl.send('write', {
       ptyId,
       b64: Buffer.from(data, 'utf8').toString('base64'),
     });
   }
 
   async resize(ptyId: string, cols: number, rows: number): Promise<void> {
-    await this.ensureCtrl();
+    if (this.stopped) return;
     await this.ctrl.call('resize', { ptyId, cols, rows });
   }
 

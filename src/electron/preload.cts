@@ -30,7 +30,9 @@ const api: FleacircusApi = {
   ptyDetachView: (ptyId) => {
     ipcRenderer.send('pty:detachView', ptyId);
   },
-  ptyWrite: (ptyId, data) => ipcRenderer.invoke('pty:write', ptyId, data),
+  ptyWrite: (ptyId, data) => {
+    ipcRenderer.send('pty:write', ptyId, data);
+  },
   ptyResize: (ptyId, cols, rows) => ipcRenderer.invoke('pty:resize', ptyId, cols, rows),
   onPtyEvent: (cb) => {
     const listener = (_ev: Electron.IpcRendererEvent, msg: PtyPushMessage) => cb(msg);

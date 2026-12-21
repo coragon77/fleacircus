@@ -204,7 +204,7 @@ export interface FleacircusApi {
   getSwarmWorkerDetail(workerId: string): Promise<SwarmWorkerDetail | null>;
   ptyAttach(ptyId: string): Promise<{ detached: boolean }>;
   ptyDetachView(ptyId: string): void;
-  ptyWrite(ptyId: string, data: string): Promise<void>;
+  ptyWrite(ptyId: string, data: string): void;
   ptyResize(ptyId: string, cols: number, rows: number): Promise<void>;
   onPtyEvent(cb: (msg: PtyPushMessage) => void): () => void;
   pickDirectory(defaultPath?: string): Promise<string | null>;
