@@ -48,6 +48,8 @@ export function ChatTab(props: ChatTabProps) {
   const [hostEl, setHostElState] = useState<HTMLDivElement | null>(null);
   const [confirmKillId, setConfirmKillId] = useState<string | null>(null);
   const active = agent ?? exitedAgent;
+  const activeId = active?.id ?? null;
+  const isDetached = Boolean(agent?.detached);
   const isExited = !agent && Boolean(exitedAgent);
 
   // Callback ref guarantees TerminalPool + ResizeObserver re-attach whenever the host div mounts
@@ -59,21 +61,21 @@ export function ChatTab(props: ChatTabProps) {
     [pool],
   );
 
-  // Keep active slot synced + visibility toggled (disposes WebGL addon when hidden!)
+  // Keep active slot synced + visibility toggled (bounded LRU WebGL pool)
   useEffect(() => {
-    if (!visible || !active || !hostEl) {
+    if (!visible || !activeId || !hostEl) {
       pool.setVisible(null);
       return;
     }
-    pool.ensureSlot(active.id, {
-      detachedToKitty: Boolean(agent?.detached),
+    pool.ensureSlot(activeId, {
+      detachedToKitty: isDetached,
       exited: isExited,
     });
-    pool.setVisible(active.id);
-    if (!isExited && !agent?.detached) {
+    pool.setVisible(activeId);
+    if (!isExited && !isDetached) {
       pool.focusVisible();
     }
-  }, [visible, active, agent?.detached, isExited, pool, hostEl]);
+  }, [visible, activeId, isDetached, isExited, pool, hostEl]);
 
   // Debounced ResizeObserver for crisp xterm fit + PTY resize
   useEffect(() => {

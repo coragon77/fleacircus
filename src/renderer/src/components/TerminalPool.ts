@@ -4,6 +4,13 @@ import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
 import type { FleacircusApi, PtyPushMessage } from '../../../shared/ipc.js';
 import { TOKENS } from '../design/tokens.js';
+import {
+  type FrameScheduler,
+  MAX_WEBGL_CONTEXTS,
+  PendingOutputBuffer,
+  VisibleWriteQueue,
+  WebglLruTracker,
+} from './terminalPoolState.js';
 
 interface TerminalSlot {
   agentId: string;
@@ -11,6 +18,8 @@ interface TerminalSlot {
   term: Terminal;
   fit: FitAddon;
   webgl: WebglAddon | null;
+  pending: PendingOutputBuffer;
+  visibleQueue: VisibleWriteQueue;
   attached: boolean;
   detachedToKitty: boolean;
   exited: boolean;
@@ -21,6 +30,11 @@ interface TerminalSlot {
   lastCols: number;
   lastRows: number;
 }
+
+const BROWSER_FRAME_SCHEDULER: FrameScheduler = {
+  request: (cb) => window.requestAnimationFrame(cb),
+  cancel: (handle) => window.cancelAnimationFrame(handle),
+};
 
 const ATTACH_RETRY_BACKOFF_MS = [500, 1000, 2000, 5000] as const;
 
@@ -43,12 +57,14 @@ function loadTermFontSize(): number {
 }
 
 /**
- * Warm per-agent xterm.js pool enforcing the single-visible-WebGL-context rule
- * (keeps Chromium WebGL contexts <= 2 even with 18 live agents), font-ready fitting,
- * SIGWINCH redraw nudges on reattach/resync, bracketed paste, and read-only exited retention.
+ * Warm per-agent xterm.js pool with a bounded LRU WebGL pool (up to 6 persistent contexts),
+ * bounded hidden-slot output buffering (64 KB), rAF-coalesced visible writes, font-ready
+ * fitting, SIGWINCH redraw nudges on reattach/resync, bracketed paste, and read-only exited
+ * retention.
  */
 export class TerminalPool {
   private readonly slots = new Map<string, TerminalSlot>();
+  private readonly webglLru = new WebglLruTracker(MAX_WEBGL_CONTEXTS);
   private host: HTMLDivElement | null = null;
   private visibleId: string | null = null;
   private fontsReady = false;
@@ -64,12 +80,14 @@ export class TerminalPool {
   mountHost(host: HTMLDivElement | null): void {
     this.host = host;
     if (!host) return;
+    let moved = false;
     for (const slot of this.slots.values()) {
       if (slot.el.parentElement !== host) {
         host.appendChild(slot.el);
+        moved = true;
       }
     }
-    this.syncVisibility();
+    this.syncVisibility(moved);
   }
 
   ensureSlot(agentId: string, opts: { detachedToKitty: boolean; exited: boolean }): TerminalSlot {
@@ -83,6 +101,8 @@ export class TerminalPool {
         // Kitty owns winsize while detached; detach Electron's PTY view so wide Kitty ANSI
         // frames never stream into our narrower xterm buffer or bleed behind the overlay.
         this.clearRetry(existing);
+        existing.visibleQueue.clear();
+        existing.pending.clear();
         if (existing.attached) {
           existing.attached = false;
           this.api.ptyDetachView(agentId);
@@ -95,6 +115,8 @@ export class TerminalPool {
       if ((wasDetached && !opts.detachedToKitty && !opts.exited) || (wasExited && !opts.exited)) {
         // Reattached from Kitty OR respawned via CLI while read-only exited slot was retained:
         // reset buffer, clear old geometry, and attach fresh stream with SIGWINCH redraw!
+        existing.visibleQueue.clear();
+        existing.pending.clear();
         existing.lastCols = 0;
         existing.lastRows = 0;
         this.clearRetry(existing);
@@ -153,6 +175,12 @@ export class TerminalPool {
       term,
       fit,
       webgl: null,
+      pending: new PendingOutputBuffer(),
+      visibleQueue: new VisibleWriteQueue(BROWSER_FRAME_SCHEDULER, (text) => {
+        if (!slot.disposed && !slot.detachedToKitty) {
+          slot.term.write(text);
+        }
+      }),
       attached: false,
       detachedToKitty: opts.detachedToKitty,
       exited: opts.exited,
@@ -306,32 +334,46 @@ export class TerminalPool {
     }
   }
 
+  private writeResetReplay(slot: TerminalSlot, text: string): void {
+    slot.term.reset();
+    if (text.length === 0) return;
+    slot.replayingCount += 1;
+    slot.term.write(text, () => {
+      slot.replayingCount = Math.max(0, slot.replayingCount - 1);
+    });
+  }
+
   handlePtyEvent(msg: PtyPushMessage): void {
     const slot = this.slots.get(msg.ptyId);
     if (!slot || slot.detachedToKitty) return;
+    const isHidden = slot.agentId !== this.visibleId;
     if (msg.type === 'data') {
-      if (msg.replay) {
-        slot.term.reset();
-        slot.replayingCount += 1;
-        slot.term.write(msg.text, () => {
-          slot.replayingCount = Math.max(0, slot.replayingCount - 1);
-        });
-      } else {
-        slot.term.write(msg.text);
+      if (isHidden) {
+        if (msg.replay) {
+          slot.pending.replaceWithReset(msg.text);
+        } else {
+          slot.pending.appendData(msg.text);
+        }
+        return;
       }
-      if (msg.replay && this.visibleId === slot.agentId && !slot.detachedToKitty) {
+      if (msg.replay) {
+        // Flush any rAF-coalesced visible chunks before reset/replay so ordering is preserved.
+        slot.visibleQueue.flush();
+        this.writeResetReplay(slot, msg.text);
         this.fitSlot(slot, true);
+      } else {
+        slot.visibleQueue.enqueue(msg.text);
       }
     } else if (msg.type === 'resync') {
-      slot.term.reset();
-      slot.replayingCount += 1;
-      slot.term.write(msg.text, () => {
-        slot.replayingCount = Math.max(0, slot.replayingCount - 1);
-      });
-      if (this.visibleId === slot.agentId && !slot.detachedToKitty) {
-        this.fitSlot(slot, true);
+      if (isHidden) {
+        slot.pending.replaceWithReset(msg.text);
+        return;
       }
+      slot.visibleQueue.flush();
+      this.writeResetReplay(slot, msg.text);
+      this.fitSlot(slot, true);
     } else if (msg.type === 'closed') {
+      slot.visibleQueue.flush();
       slot.attached = false;
       if (!slot.exited && !slot.disposed) {
         this.scheduleAttachRetry(slot);
@@ -341,52 +383,86 @@ export class TerminalPool {
 
   setVisible(agentId: string | null): void {
     if (this.visibleId === agentId) {
-      this.syncVisibility();
+      this.syncVisibility(false);
       return;
     }
-    // Detach WebGL addon from previous visible terminal so Chromium stays <= 2 WebGL contexts!
+    // Flush any rAF-coalesced visible write on the previous slot before hiding it;
+    // keep its WebGL context warm in the bounded LRU pool.
     if (this.visibleId) {
       const prev = this.slots.get(this.visibleId);
       if (prev) {
-        this.detachWebgl(prev);
+        prev.visibleQueue.flush();
         prev.el.style.display = 'none';
       }
     }
     this.visibleId = agentId;
-    this.syncVisibility();
+    this.syncVisibility(true);
   }
 
-  private syncVisibility(): void {
-    for (const [id, slot] of this.slots) {
-      const showCanvas = id === this.visibleId && !slot.detachedToKitty;
-      slot.el.style.display = showCanvas ? 'block' : 'none';
-      if (showCanvas) {
-        this.attachWebgl(slot);
-        this.fitSlot(slot, false);
-        if (!slot.exited) {
-          slot.term.focus();
-        }
-      } else {
-        this.detachWebgl(slot);
+  private syncVisibility(forceActiveSync: boolean): void {
+    const active = this.visibleId ? this.slots.get(this.visibleId) : undefined;
+    if (!forceActiveSync) {
+      if (!active) return;
+      const expectedDisplay = active.detachedToKitty ? 'none' : 'block';
+      if (active.el.style.display === expectedDisplay) {
+        return;
       }
+    }
+    if (!active || active.detachedToKitty) {
+      if (active) active.el.style.display = 'none';
+      return;
+    }
+    active.el.style.display = 'block';
+    this.attachWebgl(active);
+    const flushed = active.pending.flush();
+    if (flushed) {
+      if (flushed.reset) {
+        this.writeResetReplay(active, flushed.text);
+      } else if (flushed.text.length > 0) {
+        active.term.write(flushed.text);
+      }
+      this.fitSlot(active, flushed.reset);
+    } else {
+      this.fitSlot(active, false);
+    }
+    if (!active.exited) {
+      active.term.focus();
     }
   }
 
   private attachWebgl(slot: TerminalSlot): void {
-    if (slot.webgl) return;
+    if (slot.webgl) {
+      this.webglLru.touch(slot.agentId);
+      return;
+    }
+    // Evict least-recently-used hidden slots before constructing a new context so live
+    // WebGL contexts never exceed MAX_WEBGL_CONTEXTS even transiently.
+    for (const evictId of this.webglLru.evictionsForAttach(slot.agentId, this.visibleId)) {
+      const victim = this.slots.get(evictId);
+      if (victim) {
+        this.detachWebgl(victim);
+      } else {
+        this.webglLru.remove(evictId);
+      }
+    }
     try {
       const addon = new WebglAddon();
       addon.onContextLoss(() => {
-        this.detachWebgl(slot);
+        if (slot.webgl === addon) {
+          this.detachWebgl(slot);
+        }
       });
       slot.term.loadAddon(addon);
       slot.webgl = addon;
+      this.webglLru.attach(slot.agentId, this.visibleId);
     } catch {
+      this.webglLru.remove(slot.agentId);
       /* gracefully fall back to xterm default canvas renderer */
     }
   }
 
   private detachWebgl(slot: TerminalSlot): void {
+    this.webglLru.remove(slot.agentId);
     if (!slot.webgl) return;
     try {
       slot.webgl.dispose();
@@ -439,6 +515,8 @@ export class TerminalPool {
     if (!slot || slot.detachedToKitty) return;
     slot.detachedToKitty = true;
     this.clearRetry(slot);
+    slot.visibleQueue.clear();
+    slot.pending.clear();
     if (slot.attached) {
       slot.attached = false;
       this.api.ptyDetachView(agentId);
@@ -462,6 +540,8 @@ export class TerminalPool {
     if (!slot) return;
     slot.disposed = true;
     this.clearRetry(slot);
+    slot.visibleQueue.clear();
+    slot.pending.clear();
     this.detachWebgl(slot);
     this.api.ptyDetachView(agentId);
     slot.term.dispose();
