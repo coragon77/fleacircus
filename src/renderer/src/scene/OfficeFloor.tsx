@@ -10,13 +10,27 @@ import {
   Text,
   Texture,
 } from 'pixi.js';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { DroneSpec, FloorDeskSpec, FloorManifest } from '../../../shared/ipc.js';
 import type { AgentRecord, SwarmWorkerRecord } from '../../../shared/types.js';
 import { getDronePlateTag } from '../components/droneLabels.js';
 import { TOKENS } from '../design/tokens.js';
 import '../design/bubbles.css';
 import type { MailVisualEvent, ShiftMode } from '../state/store.js';
+import {
+  type AppliedBoxStyle,
+  type CachedSize,
+  type NightLightEntry,
+  type TetherAnchorKeyEntry,
+  type TetherKeyEntry,
+  applyBoxStyle,
+  computeNightLightsKey,
+  computeSeatOccupancyKey,
+  computeTetherLayerKey,
+  createAppliedBoxStyle,
+  getCachedSize,
+  measureCachedSize,
+} from './floorRenderCache.js';
 import { FloorSimulation, type WalkDirection, resolveActorSkinIndex } from './floorSim.js';
 import { EnvelopeRenderNode } from './messageEnvelope.js';
 import {
@@ -103,6 +117,18 @@ interface DroneRenderNode {
 const DRONE_FLY_SPEED_PX_PER_MS = 180 / 1000;
 const EMPTY_SWARM_WORKERS: readonly SwarmWorkerRecord[] = [];
 const EMPTY_SWARM_SEAT_MAP: ReadonlyMap<string, number> = new Map<string, number>();
+
+function getOrCreateStyleState(
+  styles: WeakMap<HTMLElement, AppliedBoxStyle>,
+  el: HTMLElement,
+): AppliedBoxStyle {
+  let state = styles.get(el);
+  if (!state) {
+    state = createAppliedBoxStyle();
+    styles.set(el, state);
+  }
+  return state;
+}
 
 function easeOutCubic(t: number): number {
   const inv = 1 - Math.max(0, Math.min(1, t));
@@ -286,11 +312,14 @@ export function OfficeFloor(props: OfficeFloorProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const plateElsRef = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const plateSizesRef = useRef<Map<string, { key: string; w: number; h: number }>>(new Map());
+  const plateSizesRef = useRef<Map<string, CachedSize>>(new Map());
   const bubbleElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const bubbleSizesRef = useRef<Map<string, CachedSize>>(new Map());
   const swarmPlateElsRef = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const swarmPlateSizesRef = useRef<Map<string, { key: string; w: number; h: number }>>(new Map());
+  const swarmPlateSizesRef = useRef<Map<string, CachedSize>>(new Map());
   const swarmBubbleElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const swarmBubbleSizesRef = useRef<Map<string, CachedSize>>(new Map());
+  const appliedStylesRef = useRef<WeakMap<HTMLElement, AppliedBoxStyle>>(new WeakMap());
   const hoveredDroneIdRef = useRef<string | null>(null);
   const hoveredAgentIdRef = useRef<string | null>(null);
   const [scale, setScale] = useState<number>(3);
@@ -670,6 +699,8 @@ export function OfficeFloor(props: OfficeFloorProps) {
       };
 
       let elapsed = 0;
+      let lastNightLightsKey = '';
+      let lastTetherKey = '';
       app.ticker.add((ticker) => {
         const s = sceneRef.current;
         const sim = simRef.current;
@@ -706,40 +737,69 @@ export function OfficeFloor(props: OfficeFloorProps) {
 
         // 2. Dynamic Night Shift desk light pools for working (and at-desk background-active) agents
         const isNight = cur.shift === 'night';
-        s.bgSprite.texture = isNight ? s.bgNight : s.bgDay;
+        const nextBg = isNight ? s.bgNight : s.bgDay;
+        if (s.bgSprite.texture !== nextBg) s.bgSprite.texture = nextBg;
         for (const entry of s.occupiedDeskSprites.values()) {
           const kitTex = s.deskKitTextures.get(entry.kit);
           if (!kitTex) continue;
           const targetTex = isNight ? kitTex.night : kitTex.day;
           if (entry.sprite.texture !== targetTex) entry.sprite.texture = targetTex;
         }
-        s.nightLights.clear();
+        const nightLightEntries: NightLightEntry[] = [];
         if (isNight) {
           for (const a of cur.agents) {
             const desk = manifest.desks[a.seat];
             if (!desk) continue;
-            const { lightX: lx, lightY: ly } = desk;
             if (a.state === 'working') {
-              s.nightLights.circle(lx, ly, 24).fill({ color: 0xffe4a0, alpha: 0.08 });
-              s.nightLights.circle(lx, ly, 16).fill({ color: 0xffeba8, alpha: 0.12 });
-              s.nightLights.circle(lx, ly, 10).fill({ color: 0xfff4c8, alpha: 0.16 });
+              nightLightEntries.push({ x: desk.lightX, y: desk.lightY, kind: 'work' });
             } else if (a.state === 'idle' && a.backgroundActive) {
               const actor = sim.actors.get(a.id);
               if (actor && (actor.cafeStationId || actor.walking)) continue;
+              nightLightEntries.push({ x: desk.lightX, y: desk.lightY, kind: 'bg' });
+            }
+          }
+        }
+        const nextNightLightsKey = computeNightLightsKey(isNight, nightLightEntries);
+        if (nextNightLightsKey !== lastNightLightsKey) {
+          lastNightLightsKey = nextNightLightsKey;
+          s.nightLights.clear();
+          for (const entry of nightLightEntries) {
+            const { x: lx, y: ly, kind } = entry;
+            if (kind === 'work') {
+              s.nightLights.circle(lx, ly, 24).fill({ color: 0xffe4a0, alpha: 0.08 });
+              s.nightLights.circle(lx, ly, 16).fill({ color: 0xffeba8, alpha: 0.12 });
+              s.nightLights.circle(lx, ly, 10).fill({ color: 0xfff4c8, alpha: 0.16 });
+            } else {
               s.nightLights.circle(lx, ly, 20).fill({ color: 0xdcab3c, alpha: 0.055 });
               s.nightLights.circle(lx, ly, 11).fill({ color: 0xffeba8, alpha: 0.09 });
             }
           }
         }
 
-        // 3. Sync animated agent sprites + smooth DOM nameplate coordinates (zero React re-renders!)
+        // 3. Sync animated agent sprites and queue DOM nameplate updates (zero React re-renders!)
+        const curStageW = Math.round(manifest.nativeWidth * cur.scaleX);
+        const curStageH = Math.round(manifest.nativeHeight * cur.scaleY);
         const agentsById = new Map(cur.agents.map((a) => [a.id, a]));
+        const domPlateWrites: Array<{ el: HTMLButtonElement; left: string; top: string }> = [];
+        const domPlateShows: Array<{
+          id: string;
+          el: HTMLButtonElement;
+          rx: number;
+          ry: number;
+          plateLeft: number;
+          plateTop: number;
+          isSwarm: boolean;
+        }> = [];
+        const domPlateHides: HTMLButtonElement[] = [];
+
         for (const [id, node] of s.actorNodes) {
           if (!sim.actors.has(id)) {
             if (hoveredAgentIdRef.current === id) hoveredAgentIdRef.current = null;
             s.agentLayer.removeChild(node.root);
-            node.root.destroy({ children: true });
+            node.root.destroy({ children: true, context: true });
             s.actorNodes.delete(id);
+            plateSizesRef.current.delete(id);
+            bubbleSizesRef.current.delete(id);
           }
         }
         for (const actor of sim.actors.values()) {
@@ -857,31 +917,25 @@ export function OfficeFloor(props: OfficeFloorProps) {
             actor.showZzz && !actor.showWaiting && !showBg && !showPeerFace && !actor.walking;
           node.zzzEmote.position.set(6, -16);
 
-          // Sync DOM nameplate smoothly (cached size avoids per-actor forced layout)
+          // Measure DOM nameplate during read phase before any style writes in this tick.
           const plateEl = plateElsRef.current.get(actor.id);
           if (plateEl) {
             const desk = manifest.desks[actor.seat];
             const plateTop =
               actor.walking || actor.cafeStationId ? 12 : (desk?.plateTop ?? 33) - 22;
             const plateLeft = actor.walking || actor.cafeStationId ? 0 : (desk?.plateLeft ?? 0);
-            const curStageW = Math.round(manifest.nativeWidth * cur.scaleX);
-            const curStageH = Math.round(manifest.nativeHeight * cur.scaleY);
-            const sizeKey = `${plateEl.textContent ?? ''}|${plateEl.className}`;
-            let cached = plateSizesRef.current.get(actor.id);
-            if (!cached || cached.key !== sizeKey) {
-              const w = plateEl.offsetWidth || 80;
-              const h = plateEl.offsetHeight || 26;
-              cached = { key: sizeKey, w, h };
-              plateSizesRef.current.set(actor.id, cached);
-            }
+            const cached = measureCachedSize(plateSizesRef.current, actor.id, plateEl, 80, 26);
             const halfW = Math.max(32, Math.ceil(cached.w / 2));
             const plateH = cached.h;
             const rawLeft = Math.round((rx + plateLeft) * cur.scaleX);
             const rawTop = Math.round((ry + plateTop) * cur.scaleY);
             const clampedLeft = Math.min(curStageW - halfW - 4, Math.max(halfW + 4, rawLeft));
             const clampedTop = Math.min(curStageH - plateH - 4, Math.max(4, rawTop));
-            plateEl.style.left = `${clampedLeft}px`;
-            plateEl.style.top = `${clampedTop}px`;
+            domPlateWrites.push({
+              el: plateEl,
+              left: `${clampedLeft}px`,
+              top: `${clampedTop}px`,
+            });
           }
         }
 
@@ -989,9 +1043,7 @@ export function OfficeFloor(props: OfficeFloorProps) {
               const dest = resolveParentOrigin(node.parentAgentId);
               startDroneFlight(node, dest.x, dest.y);
               const exitingPlate = swarmPlateElsRef.current.get(workerId);
-              if (exitingPlate && exitingPlate.style.display !== 'none') {
-                exitingPlate.style.display = 'none';
-              }
+              if (exitingPlate) domPlateHides.push(exitingPlate);
             }
           }
 
@@ -1039,8 +1091,10 @@ export function OfficeFloor(props: OfficeFloorProps) {
 
           if (removeNode) {
             s.droneLayer.removeChild(node.root);
-            node.root.destroy({ children: true });
+            node.root.destroy({ children: true, context: true });
             s.droneNodes.delete(workerId);
+            swarmPlateSizesRef.current.delete(workerId);
+            swarmBubbleSizesRef.current.delete(workerId);
             if (hoveredDroneIdRef.current === workerId) hoveredDroneIdRef.current = null;
             continue;
           }
@@ -1098,41 +1152,51 @@ export function OfficeFloor(props: OfficeFloorProps) {
             }
           }
 
-          // Sync DOM nameplate for seated live swarm drone
+          // Measure seated live swarm drone nameplate during read phase (defer hidden reveals).
           const swarmPlateEl = swarmPlateElsRef.current.get(workerId);
           if (swarmPlateEl) {
             if (node.exiting) {
-              if (swarmPlateEl.style.display !== 'none') swarmPlateEl.style.display = 'none';
+              domPlateHides.push(swarmPlateEl);
             } else {
-              if (swarmPlateEl.style.display === 'none') swarmPlateEl.style.display = '';
               const desk =
                 manifest.desks.find((d) => d.seat === node.seat) ?? manifest.desks[node.seat];
               const plateTop = node.flying ? 12 : (desk?.plateTop ?? 33) - 22;
               const plateLeft = node.flying ? 0 : (desk?.plateLeft ?? 0);
-              const curStageW = Math.round(manifest.nativeWidth * cur.scaleX);
-              const curStageH = Math.round(manifest.nativeHeight * cur.scaleY);
-              const sizeKey = `${swarmPlateEl.textContent ?? ''}|${swarmPlateEl.className}`;
-              let cached = swarmPlateSizesRef.current.get(workerId);
-              if (!cached || cached.key !== sizeKey) {
-                const w = swarmPlateEl.offsetWidth || 84;
-                const h = swarmPlateEl.offsetHeight || 22;
-                cached = { key: sizeKey, w, h };
-                swarmPlateSizesRef.current.set(workerId, cached);
+              if (swarmPlateEl.style.display === 'none') {
+                domPlateShows.push({
+                  id: workerId,
+                  el: swarmPlateEl,
+                  rx,
+                  ry,
+                  plateLeft,
+                  plateTop,
+                  isSwarm: true,
+                });
+              } else {
+                const cached = measureCachedSize(
+                  swarmPlateSizesRef.current,
+                  workerId,
+                  swarmPlateEl,
+                  84,
+                  22,
+                );
+                const halfW = Math.max(32, Math.ceil(cached.w / 2));
+                const plateH = cached.h;
+                const rawLeft = Math.round((rx + plateLeft) * cur.scaleX);
+                const rawTop = Math.round((ry + plateTop) * cur.scaleY);
+                const clampedLeft = Math.min(curStageW - halfW - 4, Math.max(halfW + 4, rawLeft));
+                const clampedTop = Math.min(curStageH - plateH - 4, Math.max(4, rawTop));
+                domPlateWrites.push({
+                  el: swarmPlateEl,
+                  left: `${clampedLeft}px`,
+                  top: `${clampedTop}px`,
+                });
               }
-              const halfW = Math.max(32, Math.ceil(cached.w / 2));
-              const plateH = cached.h;
-              const rawLeft = Math.round((rx + plateLeft) * cur.scaleX);
-              const rawTop = Math.round((ry + plateTop) * cur.scaleY);
-              const clampedLeft = Math.min(curStageW - halfW - 4, Math.max(halfW + 4, rawLeft));
-              const clampedTop = Math.min(curStageH - plateH - 4, Math.max(4, rawTop));
-              swarmPlateEl.style.left = `${clampedLeft}px`;
-              swarmPlateEl.style.top = `${clampedTop}px`;
             }
           }
         }
 
         // Draw dashed sky tether arcs for hovered/selected drone or coordinator swarm fan-out
-        s.tetherLayer.clear();
         const activeTetherDrones: ActiveTetherDrone[] = [];
         for (const w of cur.swarmWorkers) {
           const droneNode = s.droneNodes.get(w.id);
@@ -1149,15 +1213,18 @@ export function OfficeFloor(props: OfficeFloorProps) {
           selectedDroneId: cur.selectedSwarmWorkerId,
           selectedAgentId: cur.selectedAgentId,
         });
-        const parentAnchors = new Map<string, { x: number; y: number; hasPrimary: boolean }>();
+        const tetherEntries: TetherKeyEntry[] = [];
+        const parentAnchors = new Map<string, TetherAnchorKeyEntry>();
         for (const tether of activeTethers) {
           const droneNode = s.droneNodes.get(tether.workerId);
           if (!droneNode || droneNode.exiting) continue;
           const parentActor = sim.actors.get(tether.parentAgentId);
           if (!parentActor) continue;
-          const sx = parentActor.x;
-          const sy = parentActor.y - 10;
-          drawDashedTether(s.tetherLayer, sx, sy, droneNode.x, droneNode.y - 10, tether.emphasis);
+          const sx = Math.round(parentActor.x);
+          const sy = Math.round(parentActor.y - 10);
+          const ex = Math.round(droneNode.x);
+          const ey = Math.round(droneNode.y - 10);
+          tetherEntries.push({ sx, sy, ex, ey, emphasis: tether.emphasis });
           const existingAnchor = parentAnchors.get(tether.parentAgentId);
           if (existingAnchor) {
             existingAnchor.hasPrimary = existingAnchor.hasPrimary || tether.emphasis === 'primary';
@@ -1169,29 +1236,37 @@ export function OfficeFloor(props: OfficeFloorProps) {
             });
           }
         }
-        for (const anchor of parentAnchors.values()) {
-          const r = anchor.hasPrimary ? 2.2 : 2;
-          const alpha = anchor.hasPrimary ? 0.95 : 0.85;
-          s.tetherLayer
-            .circle(anchor.x, anchor.y, r + 0.6)
-            .fill({ color: TOKENS.ink, alpha: 0.35 });
-          s.tetherLayer.circle(anchor.x, anchor.y, r).fill({ color: TOKENS.lemon, alpha });
+        const anchorEntries = Array.from(parentAnchors.values());
+        const nextTetherKey = computeTetherLayerKey(tetherEntries, anchorEntries);
+        if (nextTetherKey !== lastTetherKey) {
+          lastTetherKey = nextTetherKey;
+          s.tetherLayer.clear();
+          for (const t of tetherEntries) {
+            drawDashedTether(s.tetherLayer, t.sx, t.sy, t.ex, t.ey, t.emphasis);
+          }
+          for (const anchor of anchorEntries) {
+            const r = anchor.hasPrimary ? 2.2 : 2;
+            const alpha = anchor.hasPrimary ? 0.95 : 0.85;
+            s.tetherLayer
+              .circle(anchor.x, anchor.y, r + 0.6)
+              .fill({ color: TOKENS.ink, alpha: 0.35 });
+            s.tetherLayer.circle(anchor.x, anchor.y, r).fill({ color: TOKENS.lemon, alpha });
+          }
         }
 
-        // 4b. Sync crisp DOM speech bubbles above working agents & drones with bottom-to-top overlap avoidance
-        const bubbleStageW = Math.round(manifest.nativeWidth * cur.scaleX);
-        const visibleBubbles: Array<{
+        // 4b. Measure-before-write sync for DOM speech bubbles & nameplates (zero interleaved reflows)
+        interface PendingBubbleItem {
+          id: string;
           el: HTMLDivElement;
           anchorX: number;
           anchorY: number;
-          centerX: number;
-          tailOffset: number;
-          w: number;
-          h: number;
-          left: number;
-          right: number;
-          bottom: number;
-        }> = [];
+          cache: Map<string, CachedSize>;
+          size: { w: number; h: number } | null;
+        }
+        const visibleBubbleInputs: PendingBubbleItem[] = [];
+        const bubblesToReveal: PendingBubbleItem[] = [];
+        const bubblesToHide: HTMLDivElement[] = [];
+
         for (const actor of sim.actors.values()) {
           const bubbleEl = bubbleElsRef.current.get(actor.id);
           if (!bubbleEl) continue;
@@ -1204,33 +1279,24 @@ export function OfficeFloor(props: OfficeFloorProps) {
             !actor.showZzz &&
             !actor.departing;
           if (!show) {
-            if (bubbleEl.style.display !== 'none') bubbleEl.style.display = 'none';
+            bubblesToHide.push(bubbleEl);
             continue;
           }
-          if (bubbleEl.style.display === 'none') bubbleEl.style.display = '';
-          const w = bubbleEl.offsetWidth || 96;
-          const h = bubbleEl.offsetHeight || 24;
-          const halfW = w / 2;
-          const anchorX = Math.round(Math.round(actor.x) * cur.scaleX);
-          const anchorY = Math.round((Math.round(actor.y) - 20) * cur.scaleY);
-          const minCenter = halfW + 6;
-          const maxCenter = Math.max(minCenter, bubbleStageW - halfW - 6);
-          const centerX = Math.max(minCenter, Math.min(maxCenter, anchorX));
-          const maxTail = Math.max(0, halfW - 10);
-          const tailOffset = Math.max(-maxTail, Math.min(maxTail, Math.round(anchorX - centerX)));
-          const bottom = Math.max(h + 4, anchorY - 5);
-          visibleBubbles.push({
+          const item: PendingBubbleItem = {
+            id: actor.id,
             el: bubbleEl,
-            anchorX,
-            anchorY,
-            centerX,
-            tailOffset,
-            w,
-            h,
-            left: centerX - halfW,
-            right: centerX + halfW,
-            bottom,
-          });
+            anchorX: Math.round(Math.round(actor.x) * cur.scaleX),
+            anchorY: Math.round((Math.round(actor.y) - 20) * cur.scaleY),
+            cache: bubbleSizesRef.current,
+            size: null,
+          };
+          if (bubbleEl.style.display === 'none') {
+            item.size = getCachedSize(item.cache, item.id, bubbleEl);
+            bubblesToReveal.push(item);
+          } else {
+            item.size = measureCachedSize(item.cache, item.id, bubbleEl, 96, 24);
+          }
+          visibleBubbleInputs.push(item);
         }
         for (const [workerId, worker] of swarmById) {
           const bubbleEl = swarmBubbleElsRef.current.get(workerId);
@@ -1243,25 +1309,97 @@ export function OfficeFloor(props: OfficeFloorProps) {
             !droneNode.flying &&
             !droneNode.exiting;
           if (!show || !droneNode) {
-            if (bubbleEl.style.display !== 'none') bubbleEl.style.display = 'none';
+            bubblesToHide.push(bubbleEl);
             continue;
           }
-          if (bubbleEl.style.display === 'none') bubbleEl.style.display = '';
-          const w = bubbleEl.offsetWidth || 96;
-          const h = bubbleEl.offsetHeight || 24;
-          const halfW = w / 2;
-          const anchorX = Math.round(Math.round(droneNode.x) * cur.scaleX);
-          const anchorY = Math.round((Math.round(droneNode.y) - 20) * cur.scaleY);
-          const minCenter = halfW + 6;
-          const maxCenter = Math.max(minCenter, bubbleStageW - halfW - 6);
-          const centerX = Math.max(minCenter, Math.min(maxCenter, anchorX));
-          const maxTail = Math.max(0, halfW - 10);
-          const tailOffset = Math.max(-maxTail, Math.min(maxTail, Math.round(anchorX - centerX)));
-          const bottom = Math.max(h + 4, anchorY - 5);
-          visibleBubbles.push({
+          const item: PendingBubbleItem = {
+            id: workerId,
             el: bubbleEl,
-            anchorX,
-            anchorY,
+            anchorX: Math.round(Math.round(droneNode.x) * cur.scaleX),
+            anchorY: Math.round((Math.round(droneNode.y) - 20) * cur.scaleY),
+            cache: swarmBubbleSizesRef.current,
+            size: null,
+          };
+          if (bubbleEl.style.display === 'none') {
+            item.size = getCachedSize(item.cache, item.id, bubbleEl);
+            bubblesToReveal.push(item);
+          } else {
+            item.size = measureCachedSize(item.cache, item.id, bubbleEl, 96, 24);
+          }
+          visibleBubbleInputs.push(item);
+        }
+
+        // Batch-reveal any previously hidden plates/bubbles before measuring cache misses.
+        if (domPlateShows.length > 0 || bubblesToReveal.length > 0) {
+          for (const p of domPlateShows) {
+            applyBoxStyle(p.el.style, getOrCreateStyleState(appliedStylesRef.current, p.el), {
+              display: '',
+            });
+          }
+          for (const b of bubblesToReveal) {
+            applyBoxStyle(b.el.style, getOrCreateStyleState(appliedStylesRef.current, b.el), {
+              display: '',
+            });
+          }
+          for (const p of domPlateShows) {
+            const cached = measureCachedSize(
+              p.isSwarm ? swarmPlateSizesRef.current : plateSizesRef.current,
+              p.id,
+              p.el,
+              p.isSwarm ? 84 : 80,
+              p.isSwarm ? 22 : 26,
+            );
+            const halfW = Math.max(32, Math.ceil(cached.w / 2));
+            const plateH = cached.h;
+            const rawLeft = Math.round((p.rx + p.plateLeft) * cur.scaleX);
+            const rawTop = Math.round((p.ry + p.plateTop) * cur.scaleY);
+            const clampedLeft = Math.min(curStageW - halfW - 4, Math.max(halfW + 4, rawLeft));
+            const clampedTop = Math.min(curStageH - plateH - 4, Math.max(4, rawTop));
+            domPlateWrites.push({
+              el: p.el,
+              left: `${clampedLeft}px`,
+              top: `${clampedTop}px`,
+            });
+          }
+          for (const b of bubblesToReveal) {
+            if (!b.size) {
+              b.size = measureCachedSize(b.cache, b.id, b.el, 96, 24);
+            }
+          }
+        }
+
+        // Write phase: apply only changed DOM styles.
+        for (const el of domPlateHides) {
+          applyBoxStyle(el.style, getOrCreateStyleState(appliedStylesRef.current, el), {
+            display: 'none',
+          });
+        }
+        for (const p of domPlateWrites) {
+          applyBoxStyle(p.el.style, getOrCreateStyleState(appliedStylesRef.current, p.el), {
+            left: p.left,
+            top: p.top,
+          });
+        }
+        for (const el of bubblesToHide) {
+          applyBoxStyle(el.style, getOrCreateStyleState(appliedStylesRef.current, el), {
+            display: 'none',
+          });
+        }
+
+        const visibleBubbles = visibleBubbleInputs.map((b) => {
+          const w = b.size?.w ?? 96;
+          const h = b.size?.h ?? 24;
+          const halfW = w / 2;
+          const minCenter = halfW + 6;
+          const maxCenter = Math.max(minCenter, curStageW - halfW - 6);
+          const centerX = Math.max(minCenter, Math.min(maxCenter, b.anchorX));
+          const maxTail = Math.max(0, halfW - 10);
+          const tailOffset = Math.max(-maxTail, Math.min(maxTail, Math.round(b.anchorX - centerX)));
+          const bottom = Math.max(h + 4, b.anchorY - 5);
+          return {
+            el: b.el,
+            anchorX: b.anchorX,
+            anchorY: b.anchorY,
             centerX,
             tailOffset,
             w,
@@ -1269,8 +1407,8 @@ export function OfficeFloor(props: OfficeFloorProps) {
             left: centerX - halfW,
             right: centerX + halfW,
             bottom,
-          });
-        }
+          };
+        });
         // Sort bottom-to-top (ties left-to-right) so lower desks stay anchored and upper overlaps nudge up
         visibleBubbles.sort((a, b) => b.anchorY - a.anchorY || a.anchorX - b.anchorX);
         const placedBubbles: Array<{ left: number; right: number; top: number; bottom: number }> =
@@ -1303,13 +1441,11 @@ export function OfficeFloor(props: OfficeFloorProps) {
             top,
             bottom: top + item.h,
           });
-          item.el.style.left = `${Math.round(item.centerX)}px`;
-          item.el.style.top = `${Math.round(top)}px`;
-          if (item.tailOffset !== 0) {
-            item.el.style.setProperty('--tail-offset', `${item.tailOffset}px`);
-          } else {
-            item.el.style.removeProperty('--tail-offset');
-          }
+          applyBoxStyle(item.el.style, getOrCreateStyleState(appliedStylesRef.current, item.el), {
+            left: `${Math.round(item.centerX)}px`,
+            top: `${Math.round(top)}px`,
+            tailOffset: item.tailOffset !== 0 ? `${item.tailOffset}px` : '',
+          });
         }
 
         // 5. Sync ginger Kitty cat sprites along parabolic hops
@@ -1383,27 +1519,34 @@ export function OfficeFloor(props: OfficeFloorProps) {
     };
   }, [manifest]);
 
+  const seatOccupancyKey = useMemo(
+    () => computeSeatOccupancyKey(agents, swarmSeatMap),
+    [agents, swarmSeatMap],
+  );
+
   // Rebuild desk click hitboxes (pointer-only, no border) and occupied workstation overlays
   // whenever seat occupancy changes. Free desks open Spawn; occupied desks select their agent or swarm worker.
   useEffect(() => {
+    void seatOccupancyKey; // Re-run only when seat occupancy signature changes.
     const s = sceneRef.current;
     if (!s || !ready) return;
     for (const c of s.deskHitLayer.removeChildren()) c.destroy();
     for (const c of s.occupiedDeskLayer.removeChildren()) c.destroy();
     s.occupiedDeskSprites.clear();
 
+    const { agents: curAgents, swarmSeatMap: curSwarmSeatMap, shift: curShift } = liveRefs.current;
     const occupantBySeat = new Map<number, AgentRecord>();
-    for (const a of agents) {
+    for (const a of curAgents) {
       if (a.state !== 'exited') occupantBySeat.set(a.seat, a);
     }
     const swarmWorkerBySeat = new Map<number, string>();
-    if (swarmSeatMap) {
-      for (const [workerId, seat] of swarmSeatMap) {
+    if (curSwarmSeatMap) {
+      for (const [workerId, seat] of curSwarmSeatMap) {
         if (!occupantBySeat.has(seat)) swarmWorkerBySeat.set(seat, workerId);
       }
     }
 
-    const isNight = liveRefs.current.shift === 'night';
+    const isNight = curShift === 'night';
     for (const desk of manifest.desks) {
       const occupant = occupantBySeat.get(desk.seat);
       const swarmWorkerId = !occupant ? swarmWorkerBySeat.get(desk.seat) : undefined;
@@ -1430,7 +1573,7 @@ export function OfficeFloor(props: OfficeFloorProps) {
         }
       }
     }
-  }, [agents, swarmSeatMap, ready, manifest]);
+  }, [seatOccupancyKey, ready, manifest]);
 
   return (
     <div
@@ -1590,17 +1733,21 @@ export function OfficeFloor(props: OfficeFloorProps) {
                   if (el) {
                     bubbleElsRef.current.set(a.id, el);
                     if (!el.style.left) {
+                      const cached = measureCachedSize(bubbleSizesRef.current, a.id, el, 100, 24);
                       const rawLeft = Math.round(initX * scaleX);
-                      const initHalfW = Math.max(48, Math.ceil((el.offsetWidth || 100) / 2));
+                      const initHalfW = Math.max(48, Math.ceil(cached.w / 2));
                       const clampedLeft = Math.min(
                         stageW - initHalfW - 6,
                         Math.max(initHalfW + 6, rawLeft),
                       );
-                      el.style.left = `${clampedLeft}px`;
-                      el.style.top = `${Math.max(4, Math.round((initY - 20) * scaleY) - 29)}px`;
+                      applyBoxStyle(el.style, getOrCreateStyleState(appliedStylesRef.current, el), {
+                        left: `${clampedLeft}px`,
+                        top: `${Math.max(4, Math.round((initY - 20) * scaleY) - 29)}px`,
+                      });
                     }
                   } else {
                     bubbleElsRef.current.delete(a.id);
+                    bubbleSizesRef.current.delete(a.id);
                   }
                 }}
                 className="activity-bubble"
@@ -1625,17 +1772,23 @@ export function OfficeFloor(props: OfficeFloorProps) {
                   if (el) {
                     swarmBubbleElsRef.current.set(w.id, el);
                     if (!el.style.left) {
+                      const cached = startHidden
+                        ? { w: 100, h: 24 }
+                        : measureCachedSize(swarmBubbleSizesRef.current, w.id, el, 100, 24);
                       const rawLeft = Math.round(initX * scaleX);
-                      const initHalfW = Math.max(48, Math.ceil((el.offsetWidth || 100) / 2));
+                      const initHalfW = Math.max(48, Math.ceil(cached.w / 2));
                       const clampedLeft = Math.min(
                         stageW - initHalfW - 6,
                         Math.max(initHalfW + 6, rawLeft),
                       );
-                      el.style.left = `${clampedLeft}px`;
-                      el.style.top = `${Math.max(4, Math.round((initY - 20) * scaleY) - 29)}px`;
+                      applyBoxStyle(el.style, getOrCreateStyleState(appliedStylesRef.current, el), {
+                        left: `${clampedLeft}px`,
+                        top: `${Math.max(4, Math.round((initY - 20) * scaleY) - 29)}px`,
+                      });
                     }
                   } else {
                     swarmBubbleElsRef.current.delete(w.id);
+                    swarmBubbleSizesRef.current.delete(w.id);
                   }
                 }}
                 className="activity-bubble is-swarm"
